@@ -164,7 +164,7 @@ class GitHub:
                 "X-GitHub-Api-Version": "2022-11-28",
                 "User-Agent": "runnerd",
             },
-            )
+        )
         try:
             with urllib.request.urlopen(request, timeout=30) as response:
                 payload = response.read()
@@ -234,13 +234,20 @@ class Multipass:
             script.write(RUN_ONCE)
 
     def run(
-            self, *args: str, check: bool = True, timeout: int = MULTIPASS_TIMEOUT_SECONDS
+        self, *args: str, check: bool = True, timeout: int = MULTIPASS_TIMEOUT_SECONDS
     ) -> subprocess.CompletedProcess:
         LOG.debug("multipass %s", " ".join(args))
         try:
             result = subprocess.run(
-                [self.path, *args], stdin=subprocess.DEVNULL, capture_output=True, text=True, encoding="utf-8",
-                errors="replace", timeout=timeout, check=False, cwd=self.run_once_dir,
+                [self.path, *args],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=timeout,
+                check=False,
+                cwd=self.run_once_dir,
             )
         except subprocess.TimeoutExpired as error:
             command = " ".join(args)
@@ -258,9 +265,9 @@ class Multipass:
         with self.recovery_lock:
             self.timeouts_in_a_row += 1
             due = (
-                    self.recover_slots is not None
-                    and self.timeouts_in_a_row >= RECOVER_AFTER_TIMEOUTS
-                    and (self.last_recovery is None or time.monotonic() - self.last_recovery >= RECOVER_INTERVAL_SECONDS)
+                self.recover_slots is not None
+                and self.timeouts_in_a_row >= RECOVER_AFTER_TIMEOUTS
+                and (self.last_recovery is None or time.monotonic() - self.last_recovery >= RECOVER_INTERVAL_SECONDS)
             )
             if not due:
                 return
@@ -288,7 +295,12 @@ class Multipass:
         )
         result = subprocess.run(
             [POWERSHELL, "-NoProfile", "-NonInteractive", "-Command", script],
-            stdin=subprocess.DEVNULL, capture_output=True, text=True, errors="replace", timeout=300, check=False,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            errors="replace",
+            timeout=300,
+            check=False,
         )
         if result.returncode != 0:
             LOG.error("recovering multipassd failed (exit %d): %s", result.returncode, result.stderr.strip())
@@ -306,8 +318,13 @@ class Multipass:
         while time.monotonic() < deadline:
             try:
                 answer = subprocess.run(
-                    [self.path, "list"], stdin=subprocess.DEVNULL, capture_output=True, text=True, errors="replace",
-                    timeout=30, check=False,
+                    [self.path, "list"],
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    text=True,
+                    errors="replace",
+                    timeout=30,
+                    check=False,
                 )
                 if answer.returncode == 0:
                     LOG.info("multipassd answers again")
@@ -328,13 +345,20 @@ class Multipass:
         # Booting several slots at once can take Multipass well past the 120 s other commands get: wait as long as it
         # does, and a little more.
         self.run(
-            "launch", config.image,
-            "--name", name,
-            "--cpus", str(config.cpus),
-            "--memory", config.memory,
-            "--disk", config.disk,
-            "--cloud-init", config.cloud_init,
-            "--timeout", str(LAUNCH_TIMEOUT_SECONDS),
+            "launch",
+            config.image,
+            "--name",
+            name,
+            "--cpus",
+            str(config.cpus),
+            "--memory",
+            config.memory,
+            "--disk",
+            config.disk,
+            "--cloud-init",
+            config.cloud_init,
+            "--timeout",
+            str(LAUNCH_TIMEOUT_SECONDS),
             timeout=LAUNCH_TIMEOUT_SECONDS + 60,
         )
         # launch returns once the instance is up; cloud-init's runcmd may still be running. status --wait exits 2
@@ -388,11 +412,17 @@ class Multipass:
         try:
             result = subprocess.run(
                 [POWERSHELL, "-NoProfile", "-NonInteractive", "-Command", script],
-                stdin=subprocess.DEVNULL, capture_output=True, text=True, errors="replace", timeout=60, check=False,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                errors="replace",
+                timeout=60,
+                check=False,
             )
             if result.returncode != 0:
-                LOG.warning("[%s] configuring Hyper-V failed (exit %d): %s", name, result.returncode,
-                            result.stderr.strip())
+                LOG.warning(
+                    "[%s] configuring Hyper-V failed (exit %d): %s", name, result.returncode, result.stderr.strip()
+                )
         except subprocess.TimeoutExpired:
             LOG.warning("[%s] configuring Hyper-V took over 60 s", name)
 

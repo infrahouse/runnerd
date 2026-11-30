@@ -1,0 +1,7 @@
+[MAIN]
+py-version=3.9
+# tests/ is a plain directory of test modules, not a package.
+recursive=yes
+
+[FORMAT]
+max-line-length=120

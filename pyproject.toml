@@ -1,0 +1,9 @@
+# Tool settings only: runnerd is one file that runs on Python 3.9+ with nothing outside the standard library.
+
+[tool.black]
+line-length = 120
+target-version = ["py39"]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]
