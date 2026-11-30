@@ -1,0 +1,32 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  runnerd as a LaunchAgent: starts at login and restarts if it exits. On logout, launchd's SIGTERM drains it: idle
+  runners are deregistered, busy ones get ExitTimeOut seconds to finish.
+
+  A template: __HOME__ stands for your home directory. The README's Mac setup installs it with __HOME__ replaced.
+-->
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.infrahouse.runnerd</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/usr/bin/python3</string>
+    <string>__HOME__/runnerd/runnerd.py</string>
+    <string>run</string>
+    <string>--config</string>
+    <string>__HOME__/runnerd/mac.json</string>
+  </array>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <true/>
+  <key>ExitTimeOut</key>
+  <integer>600</integer>
+  <key>StandardOutPath</key>
+  <string>__HOME__/Library/Logs/runnerd.log</string>
+  <key>StandardErrorPath</key>
+  <string>__HOME__/Library/Logs/runnerd.log</string>
+</dict>
+</plist>

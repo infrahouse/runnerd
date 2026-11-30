@@ -1,0 +1,127 @@
+#cloud-config
+# A runner slot: Ubuntu 24.04 (noble) with Docker CE and the GitHub Actions runner, nothing registered.
+#
+# runnerd launches each slot from this file once (runnerd.py build), stops it, and snapshots it as "clean". Before
+# every job it restores that snapshot and boots the slot cold, so a job never sees what an earlier one left behind.
+# Change this file, then run `runnerd.py build --force` to rebuild the slots from it.
+
+# UTC, as on GitHub's and the organization's runners: Multipass gives an instance the host's time zone, and code
+# that mixes local and UTC dates then fails only here, and only part of the day.
+timezone: Etc/UTC
+
+package_update: true
+package_upgrade: true
+
+packages:
+  - build-essential
+  - ca-certificates
+  - curl
+  - git
+  - gnupg
+  - jq
+  - make
+  - python-is-python3
+  - python3
+  - python3-pip
+  - python3-venv
+  - unzip
+  - zip
+
+users:
+  - default
+  # The runner runs jobs as this user. It has passwordless sudo, as GitHub-hosted runners do; it is in the docker
+  # group, which is root on the slot anyway. The slot is thrown away after every job.
+  - name: runner
+    gecos: GitHub Actions runner
+    shell: /bin/bash
+    lock_passwd: true
+    sudo: "ALL=(ALL) NOPASSWD:ALL"
+
+write_files:
+  # Docker's networks, out of the ranges Hyper-V's Default Switch takes its subnet from (172.16.0.0/12 and
+  # 192.168.0.0/16, a different one at random on every boot). Docker's own default, 172.17.0.0/16, once held the
+  # switch's subnet: containers then took the switch's gateway, the slot's DNS server, for a neighbour on their own
+  # bridge, and no name resolved in a container or a docker build. Written before Docker is installed, so the
+  # daemon starts with it.
+  - path: /etc/docker/daemon.json
+    permissions: "0644"
+    content: |
+      {
+        "bip": "10.213.0.1/24",
+        "default-address-pools": [{"base": "10.214.0.0/16", "size": 24}]
+      }
+  - path: /usr/local/sbin/setup-runner-slot
+    permissions: "0755"
+    content: |
+      #!/bin/bash
+      # Installs Docker CE and the pinned GitHub Actions runner, then marks the slot ready for runnerd.
+      set -euo pipefail
+
+      # The runner release and its SHA-256s, from the release notes of
+      # https://github.com/actions/runner/releases/tag/v2.338.2. To bump: replace all three, then rebuild the slots.
+      RUNNER_VERSION=2.338.2
+      RUNNER_SHA256_X64=baebf204307bac6193480852732f0aba2ae97b6c5597c244f4d5558390147c40
+      RUNNER_SHA256_ARM64=670adb2f268fe21dcbb58b3db0e0aa9d5b3bddfe2c651481336e561ff86de945
+
+      # Docker's release signing key.
+      DOCKER_KEY_FINGERPRINT=9DC858229FC7DD38854AE2D88D81803C0EBFCD88
+
+      # Images the jobs this pool takes pull every time: in the snapshot, they cost a job nothing.
+      PREPULL_IMAGES="postgres:18"
+
+      arch=$(dpkg --print-architecture)
+      case "$arch" in
+          amd64) runner_arch=x64; runner_sha256=$RUNNER_SHA256_X64 ;;
+          arm64) runner_arch=arm64; runner_sha256=$RUNNER_SHA256_ARM64 ;;
+          *) echo "setup-runner-slot: no runner for $arch" >&2; exit 1 ;;
+      esac
+
+      # Docker CE from Docker's repository, as on the organization's runners in AWS. The key is checked against its
+      # fingerprint before apt trusts it.
+      install -d -m 0755 /etc/apt/keyrings
+      key=$(mktemp)
+      docker_repo=https://download.docker.com/linux/ubuntu
+      curl --fail --silent --show-error --location --retry 3 --output "$key" "$docker_repo/gpg"
+      fingerprint=$(gpg --show-keys --with-colons "$key" | awk -F: '/^fpr:/ {print $10; exit}')
+      if [ "$fingerprint" != "$DOCKER_KEY_FINGERPRINT" ]; then
+          echo "setup-runner-slot: Docker's key has fingerprint $fingerprint, expected $DOCKER_KEY_FINGERPRINT" >&2
+          exit 1
+      fi
+      gpg --dearmor < "$key" > /etc/apt/keyrings/docker.gpg
+      chmod a+r /etc/apt/keyrings/docker.gpg
+      rm -f "$key"
+      echo "deb [arch=$arch signed-by=/etc/apt/keyrings/docker.gpg] $docker_repo noble stable" \
+          > /etc/apt/sources.list.d/docker.list
+      apt-get update
+      DEBIAN_FRONTEND=noninteractive apt-get install -y \
+          docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin
+      systemctl enable --now docker
+      usermod -aG docker runner
+
+      # The runner, unconfigured: runnerd starts it with a just-in-time configuration for each job.
+      tarball=$(mktemp)
+      release=https://github.com/actions/runner/releases/download/v$RUNNER_VERSION
+      curl --fail --silent --show-error --location --retry 3 --output "$tarball" \
+          "$release/actions-runner-linux-$runner_arch-$RUNNER_VERSION.tar.gz"
+      echo "$runner_sha256  $tarball" | sha256sum --check --strict -
+      install -d -o runner -g runner /home/runner/actions-runner
+      tar -xzf "$tarball" -C /home/runner/actions-runner
+      rm -f "$tarball"
+      chown -R runner:runner /home/runner/actions-runner
+      /home/runner/actions-runner/bin/installdependencies.sh
+
+      # The region the AWS SDKs and CLI default to, as on the organization's runners in AWS.
+      install -d -o runner -g runner /home/runner/.aws
+      printf '[default]\nregion = us-west-1\n' > /home/runner/.aws/config
+      chown runner:runner /home/runner/.aws/config
+
+      for image in $PREPULL_IMAGES; do
+          docker pull "$image"
+      done
+
+      install -d /var/lib/runner-slot
+      echo "$RUNNER_VERSION" > /var/lib/runner-slot/ready
+      echo "setup-runner-slot: ready, runner $RUNNER_VERSION ($runner_arch)"
+
+runcmd:
+  - [/usr/local/sbin/setup-runner-slot]

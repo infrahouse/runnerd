@@ -1,0 +1,25 @@
+{
+  "org": "infrahouse",
+  "host": "windows",
+  "multipass": "C:\\Program Files\\Multipass\\bin\\multipass.exe",
+  "slots": 5,
+  "cpus": 8,
+  "memory": "16G",
+  "dynamic_memory": {
+    "minimum": "2G",
+    "startup": "4G",
+    "maximum": "16G",
+    "buffer": 20
+  },
+  "disk": "60G",
+  "labels": [
+    "ci",
+    "ephemeral",
+    "X64",
+    "location:home",
+    "host:windows"
+  ],
+  "token_file": "C:\\ProgramData\\runnerd\\github-token",
+  "require_ac_power": false,
+  "reset": "snapshot"
+}

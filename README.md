@@ -1,0 +1,208 @@
+# runnerd
+
+Ephemeral GitHub Actions runners for a GitHub organization, in Ubuntu 24.04 VMs on a workstation.
+
+Each slot is a [Multipass](https://canonical.com/multipass) VM built once from `base.yaml` (Docker CE, the pinned
+runner, pre-pulled images) and snapshotted, stopped, as `clean`. For every job runnerd restores the slot to that
+snapshot, boots it, registers a one-job runner with GitHub's just-in-time (JIT) API, and starts the runner in the
+slot. The runner takes one job and exits, and the slot is restored again. Nothing a job leaves behind reaches the next
+job, and the GitHub token that registers runners stays on the host: a slot only ever sees its own one-job
+registration.
+
+runnerd runs on macOS (Multipass on QEMU) and on Windows 11 Pro (Multipass on Hyper-V). It is one Python file with no
+dependencies outside the standard library.
+
+## Security: keep these runners away from public repositories
+
+runnerd registers its runners for the whole organization, in the runner group `runner_group_id` names (1, the
+**Default** group, if left out). Any repository the group serves can send jobs to your workstation. GitHub doesn't let
+a runner group serve public repositories unless you turn on **Allow public repositories** for it: leave that off. A
+pull request from a fork of a public repository would otherwise run its code on your machine.
+
+## Labels: who gets these runners
+
+The slots carry the labels in the config's `labels`. The example configs give them `ci`, `ephemeral`, their
+architecture (`X64` or `ARM64`), and `location:` / `host:` labels, and leave out `self-hosted`, `Linux` and any OS
+release label. A job lands on these slots only when every label in its `runs-on` is among them, so existing workflows
+that ask for `self-hosted` keep their runners.
+
+To share jobs between these slots and runners elsewhere (in the cloud, say), give both a common label (`ci` in the
+examples) and have the jobs that may run anywhere ask for just that one. A job that needs a particular architecture
+adds `X64` or `ARM64`.
+
+A laptop pool sleeps and travels with the laptop, so a job there can die midway. Send it only jobs that are safe to
+rerun and that don't create cloud resources.
+
+## Hosts
+
+The example configs, for a Mac and a Windows desktop with 128 GB each:
+
+| | `mac.json` | `windows.json` |
+| --- | --- | --- |
+| Slots | 3 × 4 vCPU, 16 GB, 60 GB disk | 5 × 8 vCPU, 2–16 GB (Dynamic Memory), 60 GB disk |
+| Arch label | `ARM64` | `X64` |
+| Multipass backend | QEMU | Hyper-V |
+| Power | runs only on AC power; idle runners are released on battery | always on |
+
+### Dynamic Memory (Windows)
+
+By default a Hyper-V VM holds all of its `memory` for as long as it runs, used or not: five idle 16 GB slots hold
+80 GB. `dynamic_memory` in `windows.json` hands the slots Hyper-V Dynamic Memory instead:
+
+```json
+"dynamic_memory": {"minimum": "2G", "startup": "4G", "maximum": "16G", "buffer": 20}
+```
+
+A slot boots with `startup`. Hyper-V adds memory as the job needs it, up to `maximum`, and takes back what it stops
+using, down to `minimum`. `buffer` is the percentage it keeps spare on top of what the slot uses (5 to 2000; 20 if
+left out). Sizes take `M` or `G`. runnerd sets this on every slot after every restore, while the slot is off, because
+restoring a snapshot can bring back the memory settings the snapshot was taken with. `memory` still sizes the slot at
+`build`; with `dynamic_memory` set, it has no effect after that.
+
+Leave `dynamic_memory` out to give every slot its fixed `memory`. Multipass on the Mac has nothing like it.
+
+## Configuration
+
+| Key | Meaning |
+| --- | --- |
+| `org` | The GitHub organization the runners register with. |
+| `host` | Names the slots (`<host>-1`, `<host>-2`, ...) and their runners. Unique per host. |
+| `multipass` | Full path of the `multipass` CLI. |
+| `slots`, `cpus`, `memory`, `disk` | How many slots, and each one's size. |
+| `image` | The Multipass image; `noble` if left out. |
+| `labels` | The runners' labels. |
+| `runner_group_id` | The runner group; 1 (Default) if left out. |
+| `token_file` or `token_command` | Where the GitHub token comes from: a file, or a command that prints it. |
+| `require_ac_power` | macOS: serve jobs only on AC power. |
+| `reset` | `snapshot` (default) or `relaunch` (see Operating). |
+| `dynamic_memory` | Windows: see above. |
+
+`base.yaml` pre-pulls `postgres:18` and sets the AWS SDKs' default region to `us-west-1`. Change both
+(`PREPULL_IMAGES` and the `region` line) to suit your jobs, then rebuild.
+
+## GitHub token
+
+runnerd needs a token that may register and remove the organization's self-hosted runners: a fine-grained personal
+access token, resource owner **your organization**, organization permission **Self-hosted runners: Read and write**,
+nothing else. Keep it on the host only.
+
+- Mac, in the login keychain (`token_command` in `mac.json` reads it):
+
+  ```bash
+  /usr/bin/security add-generic-password -a "$USER" -s runnerd-github-token -w
+  ```
+
+- Windows, in a file only you and SYSTEM can read (`token_file` in `windows.json`):
+
+  ```powershell
+  New-Item -ItemType Directory -Force -Path C:\ProgramData\runnerd
+  Set-Content -NoNewline -Path C:\ProgramData\runnerd\github-token -Value (Read-Host 'token')
+  & 'C:\Windows\System32\icacls.exe' C:\ProgramData\runnerd\github-token /inheritance:r `
+    /grant:r "${env:USERNAME}:R" 'SYSTEM:R'
+  ```
+
+runnerd reads the token every time it registers a runner, so a rotated token needs no restart.
+
+## Setup: Mac
+
+1. Install Multipass from <https://canonical.com/multipass/install>. It installs `/usr/local/bin/multipass`.
+2. Put this repository at `~/runnerd`, and set `org` in `mac.json`.
+3. Store the token (above).
+4. Build the slots (takes several minutes; they build in parallel):
+
+   ```bash
+   /usr/bin/python3 "$HOME/runnerd/runnerd.py" build --config "$HOME/runnerd/mac.json"
+   ```
+
+5. Try it in the foreground, then stop it with Ctrl-C:
+
+   ```bash
+   /usr/bin/python3 "$HOME/runnerd/runnerd.py" run --config "$HOME/runnerd/mac.json"
+   ```
+
+6. Run it at login:
+
+   ```bash
+   /usr/bin/sed "s|__HOME__|$HOME|g" "$HOME/runnerd/com.infrahouse.runnerd.plist" \
+     > "$HOME/Library/LaunchAgents/com.infrahouse.runnerd.plist"
+   /bin/launchctl bootstrap "gui/$(/usr/bin/id -u)" "$HOME/Library/LaunchAgents/com.infrahouse.runnerd.plist"
+   ```
+
+   Its log is `~/Library/Logs/runnerd.log`. While it runs, it keeps the Mac awake on AC power (`caffeinate -s`). A
+   closed lid without an external display still puts the Mac to sleep.
+
+## Setup: Windows
+
+1. Install Python and Multipass:
+
+   ```powershell
+   & "$env:LOCALAPPDATA\Microsoft\WindowsApps\winget.exe" install --exact --id Python.Python.3.13 --scope machine
+   & "$env:LOCALAPPDATA\Microsoft\WindowsApps\winget.exe" install --exact --id Canonical.Multipass
+   ```
+
+   Multipass uses Hyper-V on Windows 11 Pro and offers to enable it; that takes a reboot. The commands below assume
+   winget put Python in `C:\Program Files\Python313`; set `$python` to wherever yours is.
+2. Put this repository at `C:\runnerd`, and set `org` in `windows.json`.
+3. Store the token (above).
+4. Build the slots:
+
+   ```powershell
+   $python = 'C:\Program Files\Python313\python.exe'
+   & $python C:\runnerd\runnerd.py build --config C:\runnerd\windows.json
+   ```
+
+5. Try it in the foreground, then stop it with Ctrl-C:
+
+   ```powershell
+   & $python C:\runnerd\runnerd.py run --config C:\runnerd\windows.json
+   ```
+
+6. Run it at boot, as you: Multipass instances belong to the user that created them. In an elevated PowerShell (it
+   asks for your password):
+
+   ```powershell
+   $user = "$env:USERDOMAIN\$env:USERNAME"
+   (Get-Content -Raw -Path C:\runnerd\runnerd-task.xml).Replace('__USER__', $user).Replace('__PYTHON__', $python) |
+     Set-Content -Path "$env:TEMP\runnerd-task.xml" -Encoding Unicode
+   & 'C:\Windows\System32\schtasks.exe' /Create /F /TN runnerd /XML "$env:TEMP\runnerd-task.xml" /RU $user /RP *
+   & 'C:\Windows\System32\schtasks.exe' /Run /TN runnerd
+   ```
+
+   The task starts a minute after boot, without a logon, and restarts runnerd if it fails. Its log is
+   `C:\runnerd\runnerd.log`.
+
+7. Keep the box from sleeping on AC, and keep Windows Update from restarting it whenever it likes:
+
+   ```powershell
+   & 'C:\Windows\System32\powercfg.exe' /change standby-timeout-ac 0
+   ```
+
+   Then set active hours in Settings → Windows Update → Advanced options. A restart fails the jobs in progress.
+
+## Operating
+
+- `runnerd.py status --config <host>.json` shows the slots.
+- Stopping `run`: the first Ctrl-C or SIGTERM drains it (idle runners are deregistered, busy ones finish their job).
+  A second one stops it at once and fails the jobs in progress. On Windows, `schtasks /End /TN runnerd` stops it at
+  once.
+- Rebuild the slots (`build --force`, with runnerd stopped) when GitHub releases a new runner (bump the version and
+  both SHA-256s in `base.yaml` first), and once a month for Ubuntu's security updates. Between rebuilds every job
+  boots the same snapshot, so its packages get no newer. A runner that is behind updates itself at the start of every
+  job, which costs time.
+- `reset: "relaunch"` in the config deletes and relaunches a slot from `base.yaml` for every job, instead of restoring
+  the snapshot. It's slower (minutes per job). Use it only if the host's Multipass can't snapshot.
+- `runnerd.py destroy --config <host>.json` deletes the slots.
+
+## Files
+
+| File | What |
+| --- | --- |
+| `runnerd.py` | The host side: build, run, status, destroy. Python 3.9+, standard library only. |
+| `base.yaml` | cloud-init for a slot. |
+| `mac.json`, `windows.json` | Example host settings. |
+| `com.infrahouse.runnerd.plist` | The Mac's LaunchAgent (a template). |
+| `runnerd-task.xml` | The Windows scheduled task (a template). |
+
+## License
+
+Apache License 2.0; see `LICENSE`.

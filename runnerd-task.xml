@@ -1,0 +1,43 @@
+<?xml version="1.0" encoding="UTF-16"?>
+<!--
+  runnerd as a Windows scheduled task: starts a minute after boot, without a logon, as the user who owns the Multipass
+  instances, and restarts if it fails. A template: __USER__ (DOMAIN\user) and __PYTHON__ (python.exe's full path) are
+  filled in by the README's Windows setup, which registers the result with schtasks.
+-->
+<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+  <RegistrationInfo>
+    <Description>runnerd: ephemeral GitHub Actions runners in Multipass VMs</Description>
+    <URI>\runnerd</URI>
+  </RegistrationInfo>
+  <Principals>
+    <Principal id="Author">
+      <UserId>__USER__</UserId>
+      <LogonType>Password</LogonType>
+      <RunLevel>HighestAvailable</RunLevel>
+    </Principal>
+  </Principals>
+  <Settings>
+    <RestartOnFailure>
+      <Interval>PT1M</Interval>
+      <Count>999</Count>
+    </RestartOnFailure>
+    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>
+    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>
+    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
+    <StartWhenAvailable>true</StartWhenAvailable>
+    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>
+    <Priority>5</Priority>
+  </Settings>
+  <Triggers>
+    <BootTrigger>
+      <Enabled>true</Enabled>
+      <Delay>PT1M</Delay>
+    </BootTrigger>
+  </Triggers>
+  <Actions Context="Author">
+    <Exec>
+      <Command>__PYTHON__</Command>
+      <Arguments>C:\runnerd\runnerd.py run --config C:\runnerd\windows.json --log C:\runnerd\runnerd.log</Arguments>
+    </Exec>
+  </Actions>
+</Task>
