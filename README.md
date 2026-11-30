@@ -68,11 +68,12 @@ Leave `dynamic_memory` out to give every slot its fixed `memory`. Multipass on t
 | `org` | The GitHub organization the runners register with. |
 | `host` | Names the slots (`<host>-1`, `<host>-2`, ...) and their runners. Unique per host. |
 | `multipass` | Full path of the `multipass` CLI. |
-| `slots`, `cpus`, `memory`, `disk` | How many slots, and each one's size. |
+| `slots`, `cpus`, `memory`, `disk` | How many slots, and each one's size: 4 CPUs, `16G` and `60G` if left out. |
 | `image` | The Multipass image; `noble` if left out. |
+| `cloud_init` | The slots' cloud-init file, relative to the config file; `base.yaml` if left out. |
 | `labels` | The runners' labels. |
 | `runner_group_id` | The runner group; 1 (Default) if left out. |
-| `token_file` or `token_command` | Where the GitHub token comes from: a file, or a command that prints it. |
+| `token_file` or `token_command` | The GitHub token's file, or a command (an argument list) that prints it. |
 | `require_ac_power` | macOS: serve jobs only on AC power. |
 | `reset` | `snapshot` (default) or `relaunch` (see Operating). |
 | `dynamic_memory` | Windows: see above. |
