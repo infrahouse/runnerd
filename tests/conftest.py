@@ -21,6 +21,8 @@ class FakeMultipassCLI:
     def __init__(self) -> None:
         self.instances: Dict[str, str] = {}
         self.calls: List[List[str]] = []
+        # Each call's keyword arguments to subprocess.run (cwd, timeout, ...), in the order of calls.
+        self.options: List[dict] = []
         self.failures: Dict[str, Tuple[int, str]] = {}
         self.list_stdout: Optional[str] = None
         self.exec_stdout = ""
@@ -35,15 +37,17 @@ class FakeMultipassCLI:
         """
         return [call for call in self.calls if call[0] == word]
 
-    def run(self, argv: List[str], **_kwargs) -> subprocess.CompletedProcess:
+    def run(self, argv: List[str], **kwargs) -> subprocess.CompletedProcess:
         """
         subprocess.run, for multipass.
 
         :param argv: the multipass path and its arguments.
+        :param kwargs: subprocess.run's options, recorded in options.
         :return: what multipass would have returned.
         """
         args = list(argv[1:])
         self.calls.append(args)
+        self.options.append(kwargs)
         word = args[0]
         if word in self.failures:
             code, message = self.failures[word]

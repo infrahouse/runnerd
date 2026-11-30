@@ -24,6 +24,7 @@ import json
 import logging
 import os
 import re
+import shutil
 import signal
 import subprocess
 import sys
@@ -248,15 +249,39 @@ class Multipass:
         # The runners' multipass exec sessions, which a recovery ends: see recover().
         self.sessions: List[subprocess.Popen] = []
         self.sessions_lock = threading.Lock()
-        # RUN_ONCE on the host, with Unix line endings, for multipass transfer. Transferred by a relative name from its
-        # own directory: a Windows path's drive letter would read as an instance name.
-        self.run_once_dir = tempfile.mkdtemp(prefix="runnerd-")
-        with open(os.path.join(self.run_once_dir, "run-once.sh"), "w", encoding="utf-8", newline="\n") as script:
-            script.write(RUN_ONCE)
+        # The host directory holding RUN_ONCE for multipass transfer: made by the first runner that needs it, and
+        # removed by close(). None until then, so build, status and destroy leave nothing behind.
+        self._script_dir: Optional[str] = None
+        self._script_lock = threading.Lock()
+
+    def close(self) -> None:
+        """Removes the host directory that held RUN_ONCE, if a runner made one. runnerd calls it on its way out."""
+        with self._script_lock:
+            directory, self._script_dir = self._script_dir, None
+        if directory is None:
+            return
+        try:
+            shutil.rmtree(directory)
+        except OSError as error:
+            LOG.warning("could not remove %s: %s", directory, error)
 
     def run(
-        self, *args: str, check: bool = True, timeout: int = MULTIPASS_TIMEOUT_SECONDS
+        self,
+        *args: str,
+        check: bool = True,
+        timeout: int = MULTIPASS_TIMEOUT_SECONDS,
+        cwd: Optional[str] = None,
     ) -> subprocess.CompletedProcess:
+        """
+        Runs a multipass command, and returns once it's done.
+
+        :param args: the command and its arguments, such as "stop", "mac-1".
+        :param check: whether a non-zero exit raises.
+        :param timeout: seconds until the command is killed; past it, it counts toward a recovery (see timed_out).
+        :param cwd: the directory to run it in; the current one if None.
+        :return: the finished command, its output decoded.
+        :raises MultipassError: when the command times out or can't start, or, with check, exits non-zero.
+        """
         LOG.debug("multipass %s", " ".join(args))
         try:
             result = subprocess.run(
@@ -268,7 +293,7 @@ class Multipass:
                 errors="replace",
                 timeout=timeout,
                 check=False,
-                cwd=self.run_once_dir,
+                cwd=cwd,
             )
         except subprocess.TimeoutExpired as error:
             command = " ".join(args)
@@ -519,7 +544,7 @@ class Multipass:
         """
         # multipass exec on Windows never closes the remote end's standard input, so nothing here relies on it: the
         # script goes in with multipass transfer, and every multipass command gets an empty standard input.
-        self.run("transfer", "run-once.sh", f"{name}:{RUN_ONCE_PATH}", timeout=60)
+        self.run("transfer", "run-once.sh", f"{name}:{RUN_ONCE_PATH}", timeout=60, cwd=self._script_directory())
         try:
             session = subprocess.Popen(  # pylint: disable=consider-using-with
                 [self.path, "exec", name, "--", "sudo", "-u", "runner", "-H", "bash", RUN_ONCE_PATH, jit_config],
@@ -536,6 +561,24 @@ class Multipass:
         with self.sessions_lock:
             self.sessions = [running for running in self.sessions if running.poll() is None] + [session]
         return session
+
+    def _script_directory(self) -> str:
+        """
+        The host directory holding RUN_ONCE, with Unix line endings, made on first use.
+
+        runner() transfers the script by its relative name, from this directory: a Windows path's drive letter would
+        read as an instance name.
+
+        :return: the directory's path.
+        """
+        with self._script_lock:
+            if self._script_dir is None:
+                directory = tempfile.mkdtemp(prefix="runnerd-")
+                path = os.path.join(directory, "run-once.sh")
+                with open(path, "w", encoding="utf-8", newline="\n") as script:
+                    script.write(RUN_ONCE)
+                self._script_dir = directory
+            return self._script_dir
 
 
 def on_ac_power() -> bool:
@@ -833,13 +876,16 @@ def main() -> int:
     threading.excepthook = log_uncaught_in_thread
     config = Config(args.config)
     multipass = Multipass(config.multipass)
-    if args.command == "build":
-        return build(config, multipass, args.force)
-    if args.command == "run":
-        return run(config, multipass)
-    if args.command == "status":
-        return status(config, multipass)
-    return destroy(config, multipass)
+    try:
+        if args.command == "build":
+            return build(config, multipass, args.force)
+        if args.command == "run":
+            return run(config, multipass)
+        if args.command == "status":
+            return status(config, multipass)
+        return destroy(config, multipass)
+    finally:
+        multipass.close()
 
 
 if __name__ == "__main__":
