@@ -161,6 +161,7 @@ runnerd reads the token every time it registers a runner, so a rotated token nee
    asks for your password):
 
    ```powershell
+   $python = 'C:\Program Files\Python313\python.exe'
    $user = "$env:USERDOMAIN\$env:USERNAME"
    $task = Get-Content -Raw -Path C:\runnerd\runnerd-task.xml
    $task.Replace('__USER__', $user).Replace('__PYTHON__', $python).Replace('encoding="UTF-8"', 'encoding="UTF-16"') |
