@@ -182,20 +182,43 @@ with the same commands.
    Enable-WindowsOptionalFeature -Online -FeatureName Microsoft-Hyper-V -All
    ```
 
-   Then install Python and Multipass, and switch Multipass to its Hyper-V driver before building any slot:
+   Then install Python, and Multipass 1.17.2 from Canonical's installer, checked against the SHA-256 GitHub lists
+   for it. If any step fails, the block stops:
 
    ```powershell
    & "$env:LOCALAPPDATA\Microsoft\WindowsApps\winget.exe" install --exact --id Python.Python.3.13 --scope machine
-   & "$env:LOCALAPPDATA\Microsoft\WindowsApps\winget.exe" install --exact --id Canonical.Multipass
+   & {
+       $ErrorActionPreference = 'Stop'
+       $ProgressPreference = 'SilentlyContinue'  # Invoke-WebRequest's progress bar slows the download down
+       $release = 'https://github.com/canonical/multipass/releases/download/v1.17.2'
+       $msi = "$env:TEMP\multipass-1.17.2+win-win64.msi"
+       Invoke-WebRequest -UseBasicParsing -Uri "$release/multipass-1.17.2%2Bwin-win64.msi" -OutFile $msi
+       $sha256 = 'F4E5E1C0055D3A8C87DB14B28681A4980F131013C8CA6A751B28A4A956B0B837'
+       if ((Get-FileHash -Algorithm SHA256 -LiteralPath $msi).Hash -ne $sha256) { throw "${msi}: wrong SHA-256" }
+       $install = Start-Process -Wait -PassThru -FilePath "$env:SystemRoot\System32\msiexec.exe" `
+           -ArgumentList '/i', "`"$msi`""
+       if ($install.ExitCode -notin 0, 3010) { throw "the Multipass installer exited $($install.ExitCode)" }
+   }
+   ```
+
+   Then, before building any slot, switch Multipass to its Hyper-V driver:
+
+   ```powershell
+   & 'C:\Program Files\Multipass\bin\multipass.exe' version
    & 'C:\Program Files\Multipass\bin\multipass.exe' set local.driver=hyperv
    & 'C:\Program Files\Multipass\bin\multipass.exe' get local.driver
    ```
 
-   The last command must print `hyperv`. Since 1.17, a new Multipass install on Windows uses the `hcs` driver, and
-   `hyperv` is deprecated. runnerd needs `hyperv`: on Windows it manages the slots' VMs with Hyper-V's PowerShell
-   cmdlets as well (save and resume off, Dynamic Memory, and turning the VMs off to bring back a stuck multipassd).
-   Multipass 1.17 still has the driver. If `set local.driver=hyperv` fails because a later release dropped it, install
-   1.17 instead (`--version 1.17.0` on the winget line).
+   `version` must show 1.17.2, and the last command must print `hyperv`. Since 1.17, a new Multipass install on
+   Windows uses the `hcs` driver, and `hyperv` is deprecated. runnerd needs `hyperv`: on Windows it manages the slots'
+   VMs with Hyper-V's PowerShell cmdlets as well (save and resume off, Dynamic Memory, and turning the VMs off to bring
+   back a stuck multipassd).
+
+   Why 1.17.2, and not winget's `Canonical.Multipass`: Multipass 1.17.0 and earlier are open to
+   [GHSA-pp54-9c8c-vp5g](https://github.com/canonical/multipass/security/advisories/GHSA-pp54-9c8c-vp5g) (an instance
+   can make `multipass transfer -r` write anywhere you can), fixed in 1.17.1, and winget's catalog can lag Canonical's
+   releases. A later release works too, as long as it still has the `hyperv` driver: change the version and the
+   SHA-256 above, and check that `set local.driver=hyperv` still succeeds.
 
    The commands below assume winget put Python in `C:\Program Files\Python313`; set `$python` to wherever yours is.
 2. Put this repository at `C:\runnerd`, and set `org` in `windows.json`.
