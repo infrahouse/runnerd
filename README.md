@@ -56,12 +56,18 @@ By default a Hyper-V VM holds all of its `memory` for as long as it runs, used o
 A slot boots with `startup`. Hyper-V adds memory as the job needs it, up to `maximum`, and takes back what it stops
 using, down to `minimum`. `buffer` is the percentage it keeps spare on top of what the slot uses (5 to 2000; 20 if
 left out). Sizes take `M` or `G`. runnerd sets this on every slot after every restore, while the slot is off, because
-restoring a snapshot can bring back the memory settings the snapshot was taken with. `memory` still sizes the slot at
-`build`; with `dynamic_memory` set, it has no effect after that.
+restoring a snapshot can bring back the memory settings the snapshot was taken with.
+
+So `dynamic_memory` works with `reset: "snapshot"` (the default) only. There, `memory` sizes the slot at `build` and
+has no effect after that. With `reset: "relaunch"`, every launch gives the slot its fixed `memory`, and runnerd
+doesn't set Dynamic Memory.
 
 Leave `dynamic_memory` out to give every slot its fixed `memory`. Multipass on the Mac has nothing like it.
 
 ## Configuration
+
+`org`, `host`, `multipass`, `slots`, `labels` and exactly one of `token_file` and `token_command` are required; the
+other keys have defaults.
 
 | Key | Meaning |
 | --- | --- |
@@ -73,10 +79,10 @@ Leave `dynamic_memory` out to give every slot its fixed `memory`. Multipass on t
 | `cloud_init` | The slots' cloud-init file, relative to the config file; `base.yaml` if left out. |
 | `labels` | The runners' labels. |
 | `runner_group_id` | The runner group; 1 (Default) if left out. |
-| `token_file` or `token_command` | The GitHub token's file, or a command (an argument list) that prints it. |
-| `require_ac_power` | macOS: serve jobs only on AC power. |
+| `token_file` or `token_command` | Exactly one: the token's file, or a command (an argument list) that prints it. |
+| `require_ac_power` | macOS: serve jobs only on AC power; `false` if left out. |
 | `reset` | `snapshot` (default) or `relaunch` (see Operating). |
-| `dynamic_memory` | Windows: see above. |
+| `dynamic_memory` | Windows, with `reset: "snapshot"`: see above. Left out, every slot has its fixed `memory`. |
 
 `base.yaml` pre-pulls `postgres:18` and sets the AWS SDKs' default region to `us-west-1`. Change both
 (`PREPULL_IMAGES` and the `region` line) to suit your jobs, then rebuild.
