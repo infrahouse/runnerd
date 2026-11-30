@@ -19,6 +19,7 @@ Python 3.9 or later, standard library only.
 """
 
 import argparse
+import http.client
 import json
 import logging
 import os
@@ -32,7 +33,8 @@ import time
 import urllib.error
 import urllib.request
 import uuid
-from typing import Iterator, List, Optional, Tuple
+from types import TracebackType
+from typing import Iterator, List, Optional, Tuple, Type
 
 API_URL = "https://api.github.com"
 SNAPSHOT = "clean"
@@ -69,6 +71,14 @@ RECOVER_INTERVAL_SECONDS = 600
 POWERSHELL = r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe"
 
 LOG = logging.getLogger("runnerd")
+
+
+class MultipassError(Exception):
+    """A multipass command failed, timed out, or printed something runnerd can't read. The slot retries."""
+
+
+class GitHubError(Exception):
+    """A GitHub API call failed, or the token couldn't be read. The slot retries."""
 
 
 def megabytes(size: str) -> int:
@@ -134,15 +144,23 @@ class Config:
         return [f"{self.host}-{number}" for number in range(1, self.slots + 1)]
 
     def token(self) -> str:
-        """Reads the token every time, so that a rotated one is picked up without a restart."""
-        if self.token_command:
-            result = subprocess.run(self.token_command, check=True, capture_output=True, text=True)
-            token = result.stdout.strip()
-        else:
-            with open(self.token_file, encoding="utf-8") as token_file:
-                token = token_file.read().strip()
+        """
+        Reads the token every time, so that a rotated one is picked up without a restart.
+
+        :return: the GitHub token.
+        :raises GitHubError: when token_command fails, token_file can't be read, or the token is empty.
+        """
+        try:
+            if self.token_command:
+                result = subprocess.run(self.token_command, check=True, capture_output=True, text=True)
+                token = result.stdout.strip()
+            else:
+                with open(self.token_file, encoding="utf-8") as token_file:
+                    token = token_file.read().strip()
+        except (OSError, subprocess.CalledProcessError) as error:
+            raise GitHubError(f"could not read the GitHub token: {error}") from error
         if not token:
-            raise RuntimeError("the GitHub token is empty")
+            raise GitHubError("the GitHub token is empty")
         return token
 
 
@@ -173,7 +191,10 @@ class GitHub:
             if error.code == 404:
                 return 404, None
             detail = error.read().decode(errors="replace")
-            raise RuntimeError(f"GitHub {method} {path}: {error.code} {detail}") from error
+            raise GitHubError(f"GitHub {method} {path}: {error.code} {detail}") from error
+        except (OSError, http.client.HTTPException, ValueError) as error:
+            # No network or DNS yet, a timeout, a dropped connection, or a body that isn't JSON.
+            raise GitHubError(f"GitHub {method} {path}: {error}") from error
 
     def jit_config(self, name: str) -> Tuple[int, str]:
         """Registers a one-job runner; returns its ID and the encoded configuration run.sh takes."""
@@ -252,12 +273,14 @@ class Multipass:
         except subprocess.TimeoutExpired as error:
             command = " ".join(args)
             self.timed_out()
-            raise RuntimeError(f"multipass {command} took over {timeout} s; is multipassd responding?") from error
+            raise MultipassError(f"multipass {command} took over {timeout} s; is multipassd responding?") from error
+        except OSError as error:
+            raise MultipassError(f"could not run {self.path}: {error}") from error
         with self.recovery_lock:
             self.timeouts_in_a_row = 0
         if check and result.returncode != 0:
             command = " ".join(args)
-            raise RuntimeError(f"multipass {command} exited {result.returncode}: {result.stderr.strip()}")
+            raise MultipassError(f"multipass {command} exited {result.returncode}: {result.stderr.strip()}")
         return result
 
     def timed_out(self) -> None:
@@ -293,15 +316,20 @@ class Multipass:
             "| Stop-VM -TurnOff -Force; "
             "Start-Service -Name Multipass"
         )
-        result = subprocess.run(
-            [POWERSHELL, "-NoProfile", "-NonInteractive", "-Command", script],
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            text=True,
-            errors="replace",
-            timeout=300,
-            check=False,
-        )
+        try:
+            result = subprocess.run(
+                [POWERSHELL, "-NoProfile", "-NonInteractive", "-Command", script],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                errors="replace",
+                timeout=300,
+                check=False,
+            )
+        except (subprocess.TimeoutExpired, OSError) as error:
+            # The next timeouts bring the next recovery, RECOVER_INTERVAL_SECONDS from now.
+            LOG.error("recovering multipassd failed: %s", error)
+            return
         if result.returncode != 0:
             LOG.error("recovering multipassd failed (exit %d): %s", result.returncode, result.stderr.strip())
             return
@@ -330,7 +358,7 @@ class Multipass:
                     LOG.info("multipassd answers again")
                     return
             except subprocess.TimeoutExpired:
-                pass
+                LOG.info("multipassd doesn't answer yet")
             time.sleep(10)
         LOG.error("multipassd still doesn't answer after the restart")
 
@@ -365,7 +393,7 @@ class Multipass:
         # when cloud-init finished with recoverable errors (a deprecated key, say); the ready marker is what counts.
         result = self.run("exec", name, "--", "cloud-init", "status", "--wait", check=False, timeout=1800)
         if result.returncode not in (0, 2):
-            raise RuntimeError(
+            raise MultipassError(
                 f"cloud-init failed in {name} (exit {result.returncode}); its log: "
                 f"multipass exec {name} -- sudo tail -n 50 /var/log/cloud-init-output.log"
             )
@@ -373,7 +401,7 @@ class Multipass:
 
     def check_ready(self, name: str) -> None:
         if self.run("exec", name, "--", "test", "-f", READY_MARKER, check=False).returncode != 0:
-            raise RuntimeError(
+            raise MultipassError(
                 f"{name} has no {READY_MARKER}: base.yaml's setup didn't finish; its log: "
                 f"multipass exec {name} -- sudo tail -n 50 /var/log/cloud-init-output.log"
             )
@@ -425,6 +453,8 @@ class Multipass:
                 )
         except subprocess.TimeoutExpired:
             LOG.warning("[%s] configuring Hyper-V took over 60 s", name)
+        except OSError as error:
+            LOG.warning("[%s] could not run PowerShell to configure Hyper-V: %s", name, error)
 
     def restore(self, name: str) -> None:
         self.run("restore", f"{name}.{SNAPSHOT}", "--destructive", timeout=600)
@@ -444,16 +474,19 @@ class Multipass:
         # multipass exec on Windows never closes the remote end's standard input, so nothing here relies on it: the
         # script goes in with multipass transfer, and every multipass command gets an empty standard input.
         self.run("transfer", "run-once.sh", f"{name}:{RUN_ONCE_PATH}", timeout=60)
-        session = subprocess.Popen(  # pylint: disable=consider-using-with
-            [self.path, "exec", name, "--", "sudo", "-u", "runner", "-H", "bash", RUN_ONCE_PATH, jit_config],
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            bufsize=1,
-        )
+        try:
+            session = subprocess.Popen(  # pylint: disable=consider-using-with
+                [self.path, "exec", name, "--", "sudo", "-u", "runner", "-H", "bash", RUN_ONCE_PATH, jit_config],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                bufsize=1,
+            )
+        except OSError as error:
+            raise MultipassError(f"could not run {self.path}: {error}") from error
         with self.sessions_lock:
             self.sessions = [running for running in self.sessions if running.poll() is None] + [session]
         return session
@@ -493,12 +526,13 @@ class Slot(threading.Thread):
                 if self.draining.is_set():
                     break
                 self.serve_one_job()
-            except Exception:  # pylint: disable=broad-except
+            except (MultipassError, GitHubError):
+                # Anything else ends the thread, and run() then drains and exits 1, to be restarted.
                 LOG.exception("[%s] failed; retrying in %d s", self.slot, RETRY_SECONDS)
                 self.draining.wait(RETRY_SECONDS)
         try:
             self.multipass.stop(self.slot)
-        except Exception:  # pylint: disable=broad-except
+        except MultipassError:
             LOG.exception("[%s] could not stop", self.slot)
         LOG.info("[%s] stopped", self.slot)
 
@@ -571,14 +605,20 @@ class Slot(threading.Thread):
 
 
 def build(config: Config, multipass: Multipass, force: bool) -> int:
-    """Creates the slots from base.yaml, in parallel, and snapshots each one stopped."""
-    failures: List[str] = []
+    """
+    Creates the slots from base.yaml, in parallel, and snapshots each one stopped.
+
+    :return: 0 when every slot is built (or already exists, without force), 1 otherwise.
+    """
+    # A slot is built once its thread gets here: one that ended on an unexpected error never does.
+    built: List[str] = []
 
     def build_one(name: str) -> None:
         try:
             if multipass.state(name) is not None:
                 if not force:
                     LOG.info("[%s] exists; --force rebuilds it", name)
+                    built.append(name)
                     return
                 multipass.delete(name)
             LOG.info("[%s] launching from %s", name, config.cloud_init)
@@ -587,15 +627,16 @@ def build(config: Config, multipass: Multipass, force: bool) -> int:
             if config.reset == "snapshot":
                 multipass.snapshot(name)
             LOG.info("[%s] built", name)
-        except Exception:  # pylint: disable=broad-except
+            built.append(name)
+        except MultipassError:
             LOG.exception("[%s] build failed", name)
-            failures.append(name)
 
     threads = [threading.Thread(target=build_one, args=(name,)) for name in config.slot_names()]
     for thread in threads:
         thread.start()
     for thread in threads:
         thread.join()
+    failures = [name for name in config.slot_names() if name not in built]
     if failures:
         LOG.error("failed: %s", ", ".join(failures))
         return 1
@@ -626,7 +667,7 @@ def run(config: Config, multipass: Multipass) -> int:
         for slot in slots:
             try:
                 slot.release_if_idle()
-            except Exception:  # pylint: disable=broad-except
+            except GitHubError:
                 LOG.exception("[%s] could not release its runner", slot.slot)
 
     def on_signal(signum, _frame) -> None:
@@ -650,7 +691,7 @@ def run(config: Config, multipass: Multipass) -> int:
     LOG.info("%d slots, labels %s", len(slots), ",".join(config.labels))
     try:
         remove_leftover_runners(config, github)
-    except Exception:  # pylint: disable=broad-except
+    except GitHubError:
         # Right after boot the network may not be up yet. The leftovers are only clutter, and GitHub drops offline
         # runners on its own; the slots retry their own GitHub calls.
         LOG.exception("could not remove leftover runners; carrying on")
@@ -658,7 +699,16 @@ def run(config: Config, multipass: Multipass) -> int:
         slot.start()
 
     was_on_ac = True
+    failed = False
     while any(slot.is_alive() for slot in slots):
+        if not draining.is_set() and not all(slot.is_alive() for slot in slots):
+            # A slot's thread ends only once draining starts: one that ended sooner stopped on an error it can't
+            # retry, which log_uncaught_in_thread logged. Drain, and exit non-zero for launchd or the scheduled task
+            # to start runnerd again.
+            LOG.error("a slot stopped on an unexpected error: draining, to exit and be restarted")
+            failed = True
+            draining.set()
+            threading.Thread(target=release_idle, daemon=True).start()
         if config.require_ac_power and not draining.is_set():
             now_on_ac = on_ac_power()
             if was_on_ac and not now_on_ac:
@@ -666,7 +716,7 @@ def run(config: Config, multipass: Multipass) -> int:
                 release_idle()
             was_on_ac = now_on_ac
         time.sleep(1 if draining.is_set() else POWER_POLL_SECONDS)
-    return 0
+    return 1 if failed else 0
 
 
 def status(config: Config, multipass: Multipass) -> int:
@@ -680,6 +730,34 @@ def destroy(config: Config, multipass: Multipass) -> int:
         multipass.delete(name)
         LOG.info("[%s] deleted", name)
     return 0
+
+
+def log_uncaught(
+    exc_type: Type[BaseException], exc_value: BaseException, exc_traceback: Optional[TracebackType]
+) -> None:
+    """
+    sys.excepthook: logs an exception nothing caught, so that it reaches --log. runnerd then exits 1.
+
+    :param exc_type: the exception's class.
+    :param exc_value: the exception.
+    :param exc_traceback: its traceback.
+    """
+    if issubclass(exc_type, KeyboardInterrupt):
+        sys.__excepthook__(exc_type, exc_value, exc_traceback)
+        return
+    LOG.critical("runnerd failed", exc_info=(exc_type, exc_value, exc_traceback))
+
+
+def log_uncaught_in_thread(args: "threading.ExceptHookArgs") -> None:
+    """
+    threading.excepthook: logs an exception that ended a thread (a slot's, say), so that it reaches --log.
+
+    :param args: the exception, its traceback, and the thread.
+    """
+    if args.exc_type is SystemExit:
+        return
+    name = args.thread.name if args.thread is not None else "a thread"
+    LOG.critical("%s failed", name, exc_info=(args.exc_type, args.exc_value, args.exc_traceback))
 
 
 def main() -> int:
@@ -697,20 +775,18 @@ def main() -> int:
         format="%(asctime)s %(levelname)s %(message)s",
         handlers=[handler],
     )
-    try:
-        config = Config(args.config)
-        multipass = Multipass(config.multipass)
-        if args.command == "build":
-            return build(config, multipass, args.force)
-        if args.command == "run":
-            return run(config, multipass)
-        if args.command == "status":
-            return status(config, multipass)
-        return destroy(config, multipass)
-    except Exception:  # pylint: disable=broad-except
-        # Under the scheduled task there is no console: without this, the traceback goes nowhere.
-        LOG.exception("runnerd %s failed", args.command)
-        return 1
+    # Under the scheduled task there is no console: an uncaught exception's traceback must go to the log.
+    sys.excepthook = log_uncaught
+    threading.excepthook = log_uncaught_in_thread
+    config = Config(args.config)
+    multipass = Multipass(config.multipass)
+    if args.command == "build":
+        return build(config, multipass, args.force)
+    if args.command == "run":
+        return run(config, multipass)
+    if args.command == "status":
+        return status(config, multipass)
+    return destroy(config, multipass)
 
 
 if __name__ == "__main__":
