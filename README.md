@@ -162,7 +162,8 @@ runnerd reads the token every time it registers a runner, so a rotated token nee
 
    ```powershell
    $user = "$env:USERDOMAIN\$env:USERNAME"
-   (Get-Content -Raw -Path C:\runnerd\runnerd-task.xml).Replace('__USER__', $user).Replace('__PYTHON__', $python) |
+   $task = Get-Content -Raw -Path C:\runnerd\runnerd-task.xml
+   $task.Replace('__USER__', $user).Replace('__PYTHON__', $python).Replace('encoding="UTF-8"', 'encoding="UTF-16"') |
      Set-Content -Path "$env:TEMP\runnerd-task.xml" -Encoding Unicode
    & 'C:\Windows\System32\schtasks.exe' /Create /F /TN runnerd /XML "$env:TEMP\runnerd-task.xml" /RU $user /RP *
    & 'C:\Windows\System32\schtasks.exe' /Run /TN runnerd
