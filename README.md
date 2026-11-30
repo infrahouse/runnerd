@@ -119,10 +119,13 @@ registration to anyone else, whatever the token's permissions. Keep the token on
       $others = $acl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier]) |
           Where-Object { $_.IdentityReference -ne $me -and $_.IdentityReference -ne $system }
       if (-not $acl.AreAccessRulesProtected -or $others) { throw "$dir is not private; the token was not stored" }
-      # A token file from before may carry other permissions: the new one inherits the directory's.
-      Remove-Item -Force -Path "$dir\github-token" -ErrorAction SilentlyContinue
+      # A token file from before may carry other permissions. The token goes into a new file, which inherits the
+      # directory's; if the old one can't be deleted, or the new one can't be created, this stops here.
+      $file = "$dir\github-token"
+      if (Test-Path -LiteralPath $file) { Remove-Item -Force -LiteralPath $file }
+      New-Item -ItemType File -Path $file | Out-Null
       $token = Read-Host -AsSecureString -Prompt 'GitHub token'
-      Set-Content -NoNewline -Path "$dir\github-token" -Value (New-Object Net.NetworkCredential '', $token).Password
+      Set-Content -NoNewline -LiteralPath $file -Value (New-Object Net.NetworkCredential '', $token).Password
   }
   ```
 
