@@ -425,9 +425,36 @@ class Multipass:
                 f"multipass exec {name} -- sudo tail -n 50 /var/log/cloud-init-output.log"
             )
 
-    def stop(self, name: str) -> None:
-        if self.state(name) not in (None, "Stopped"):
-            self.run("stop", name, timeout=300)
+    def stop(self, name: str, discard: bool = False) -> None:
+        """
+        Stops the instance, if it exists and isn't stopped already.
+
+        Multipass stops only a Running instance gracefully; it refuses one that is Unknown, Suspended or Starting, as
+        a multipassd recovery can leave them. multipass stop --force stops those. It's for when what the slot holds
+        doesn't matter any more:
+
+        :param name: the instance.
+        :param discard: True when the slot is restored before it serves again (reset, park, the end of run): then
+            an instance that isn't Running, or a Running one whose graceful stop fails, is forced off. False before a
+            snapshot (build), which must be of a clean shutdown: then those raise.
+        :raises MultipassError: when the instance can't be stopped.
+        """
+        state = self.state(name)
+        if state in (None, "Stopped"):
+            return
+        if state == "Running":
+            try:
+                self.run("stop", name, timeout=300)
+                return
+            except MultipassError:
+                if not discard:
+                    raise
+                LOG.warning("[%s] didn't stop gracefully: forcing it off", name)
+        elif not discard:
+            raise MultipassError(f"{name} is {state}: multipass stops only a Running instance gracefully")
+        else:
+            LOG.warning("[%s] is %s, which multipass doesn't stop gracefully: forcing it off", name, state)
+        self.run("stop", "--force", name, timeout=300)
 
     def start(self, name: str) -> None:
         self.run("start", name, timeout=600)
@@ -550,7 +577,7 @@ class Slot(threading.Thread):
                 LOG.exception("[%s] failed; retrying in %d s", self.slot, RETRY_SECONDS)
                 self.draining.wait(RETRY_SECONDS)
         try:
-            self.multipass.stop(self.slot)
+            self.multipass.stop(self.slot, discard=True)
         except MultipassError:
             LOG.exception("[%s] could not stop", self.slot)
         LOG.info("[%s] stopped", self.slot)
@@ -558,7 +585,7 @@ class Slot(threading.Thread):
     def park(self) -> None:
         """On battery: the slot stays stopped until the Mac is on AC power again."""
         LOG.info("[%s] on battery: parked", self.slot)
-        self.multipass.stop(self.slot)
+        self.multipass.stop(self.slot, discard=True)
         while not self.draining.is_set() and not on_ac_power():
             self.draining.wait(POWER_POLL_SECONDS)
 
@@ -567,7 +594,7 @@ class Slot(threading.Thread):
         if self.config.reset == "snapshot":
             with LIFECYCLE:
                 LOG.info("[%s] restoring the clean snapshot", self.slot)
-                self.multipass.stop(self.slot)
+                self.multipass.stop(self.slot, discard=True)
                 self.multipass.restore(self.slot)
                 if self.multipass.hyperv:
                     self.multipass.configure_hyperv(self.slot)

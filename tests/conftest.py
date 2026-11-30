@@ -13,8 +13,9 @@ class FakeMultipassCLI:
     """
     Answers the subprocess.run calls runnerd.Multipass makes, from a dict of instances and their states.
 
-    Like Multipass, it stops only a Running instance unless --force is given. A command word in failures fails with
-    the exit code and message given there; list_stdout, when set, replaces list's output.
+    Like Multipass, it stops only a Running instance unless --force is given; with refuse_graceful_stop, it doesn't
+    stop a Running one either (an unresponsive VM, say). A command word in failures fails with the exit code and
+    message given there; list_stdout, when set, replaces list's output.
     """
 
     def __init__(self) -> None:
@@ -23,6 +24,7 @@ class FakeMultipassCLI:
         self.failures: Dict[str, Tuple[int, str]] = {}
         self.list_stdout: Optional[str] = None
         self.exec_stdout = ""
+        self.refuse_graceful_stop = False
 
     def commands(self, word: str) -> List[List[str]]:
         """
@@ -55,8 +57,8 @@ class FakeMultipassCLI:
             return subprocess.CompletedProcess(argv, 0, stdout, "")
         if word == "stop":
             name = args[-1]
-            if "--force" not in args and self.instances.get(name) != "Running":
-                return subprocess.CompletedProcess(argv, 2, "", f"stop failed: {name} is not running")
+            if "--force" not in args and (self.instances.get(name) != "Running" or self.refuse_graceful_stop):
+                return subprocess.CompletedProcess(argv, 2, "", f"stop failed: {name} didn't stop")
             self.instances[name] = "Stopped"
         if word == "delete":
             self.instances.pop(args[-1], None)
