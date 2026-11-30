@@ -126,6 +126,9 @@ with the same commands.
 ## Setup: Mac
 
 1. Install Multipass from <https://canonical.com/multipass/install>. It installs `/usr/local/bin/multipass`.
+
+   runnerd runs on `/usr/bin/python3`, which comes with Apple's Command Line Tools. If `/usr/bin/python3 --version`
+   doesn't print a version, install them (`/usr/bin/xcode-select --install`) and try again.
 2. Put this repository at `~/runnerd`, and set `org` in `mac.json`.
 3. Store the token (above).
 4. Build the slots (takes several minutes; they build in parallel):
@@ -143,6 +146,7 @@ with the same commands.
 6. Run it at login:
 
    ```bash
+   /bin/mkdir -p "$HOME/Library/LaunchAgents"
    /usr/bin/sed "s|__HOME__|$HOME|g" "$HOME/runnerd/com.infrahouse.runnerd.plist" \
      > "$HOME/Library/LaunchAgents/com.infrahouse.runnerd.plist"
    /bin/launchctl bootstrap "gui/$(/usr/bin/id -u)" "$HOME/Library/LaunchAgents/com.infrahouse.runnerd.plist"
