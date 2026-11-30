@@ -41,7 +41,7 @@ The example configs, for a Mac and a Windows desktop with 128 GB each:
 | --- | --- | --- |
 | Slots | 3 × 4 vCPU, 16 GB, 60 GB disk | 5 × 8 vCPU, 2–16 GB (Dynamic Memory), 60 GB disk |
 | Arch label | `ARM64` | `X64` |
-| Multipass backend | QEMU | Hyper-V |
+| Multipass driver | `qemu` | `hyperv` (see Setup: Windows) |
 | Power | runs only on AC power; idle runners are released on battery | always on |
 
 ### Dynamic Memory (Windows)
@@ -134,15 +134,28 @@ runnerd reads the token every time it registers a runner, so a rotated token nee
 
 ## Setup: Windows
 
-1. Install Python and Multipass:
+1. Turn on Hyper-V, in an elevated PowerShell, and restart Windows when it asks:
+
+   ```powershell
+   Enable-WindowsOptionalFeature -Online -FeatureName Microsoft-Hyper-V -All
+   ```
+
+   Then install Python and Multipass, and switch Multipass to its Hyper-V driver before building any slot:
 
    ```powershell
    & "$env:LOCALAPPDATA\Microsoft\WindowsApps\winget.exe" install --exact --id Python.Python.3.13 --scope machine
    & "$env:LOCALAPPDATA\Microsoft\WindowsApps\winget.exe" install --exact --id Canonical.Multipass
+   & 'C:\Program Files\Multipass\bin\multipass.exe' set local.driver=hyperv
+   & 'C:\Program Files\Multipass\bin\multipass.exe' get local.driver
    ```
 
-   Multipass uses Hyper-V on Windows 11 Pro and offers to enable it; that takes a reboot. The commands below assume
-   winget put Python in `C:\Program Files\Python313`; set `$python` to wherever yours is.
+   The last command must print `hyperv`. Since 1.17, a new Multipass install on Windows uses the `hcs` driver, and
+   `hyperv` is deprecated. runnerd needs `hyperv`: on Windows it manages the slots' VMs with Hyper-V's PowerShell
+   cmdlets as well (save and resume off, Dynamic Memory, and turning the VMs off to bring back a stuck multipassd).
+   Multipass 1.17 still has the driver. If `set local.driver=hyperv` fails because a later release dropped it, install
+   1.17 instead (`--version 1.17.0` on the winget line).
+
+   The commands below assume winget put Python in `C:\Program Files\Python313`; set `$python` to wherever yours is.
 2. Put this repository at `C:\runnerd`, and set `org` in `windows.json`.
 3. Store the token (above).
 4. Build the slots:
