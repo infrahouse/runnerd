@@ -91,19 +91,37 @@ registration to anyone else, whatever the token's permissions. Keep the token on
 - Mac, in the login keychain (`token_command` in `mac.json` reads it):
 
   ```bash
-  /usr/bin/security add-generic-password -a "$USER" -s runnerd-github-token -w
+  /usr/bin/security add-generic-password -U -a "$USER" -s runnerd-github-token -w
   ```
 
-- Windows, in a file only you and SYSTEM can read (`token_file` in `windows.json`):
+- Windows, in a file only you and SYSTEM can open (`token_file` in `windows.json`). This makes
+  `C:\ProgramData\runnerd` private, checks that it is, and only then asks for the token, without echoing it. If any
+  step fails, it stops before the token is written:
 
   ```powershell
-  New-Item -ItemType Directory -Force -Path C:\ProgramData\runnerd
-  Set-Content -NoNewline -Path C:\ProgramData\runnerd\github-token -Value (Read-Host 'token')
-  & 'C:\Windows\System32\icacls.exe' C:\ProgramData\runnerd\github-token /inheritance:r `
-    /grant:r "${env:USERNAME}:R" 'SYSTEM:R'
+  & {
+      $ErrorActionPreference = 'Stop'
+      $dir = 'C:\ProgramData\runnerd'
+      $me = [Security.Principal.WindowsIdentity]::GetCurrent().User
+      $system = New-Object Security.Principal.SecurityIdentifier 'S-1-5-18'
+      New-Item -ItemType Directory -Force -Path $dir | Out-Null
+      # On the directory and what is created in it: you may change, SYSTEM may read, nothing is inherited.
+      & 'C:\Windows\System32\icacls.exe' $dir /inheritance:r `
+          /grant:r "*$($me.Value):(OI)(CI)M" "*$($system.Value):(OI)(CI)R"
+      if ($LASTEXITCODE -ne 0) { throw "icacls failed (exit $LASTEXITCODE); the token was not stored" }
+      $acl = Get-Acl -Path $dir
+      $others = $acl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier]) |
+          Where-Object { $_.IdentityReference -ne $me -and $_.IdentityReference -ne $system }
+      if (-not $acl.AreAccessRulesProtected -or $others) { throw "$dir is not private; the token was not stored" }
+      # A token file from before may carry other permissions: the new one inherits the directory's.
+      Remove-Item -Force -Path "$dir\github-token" -ErrorAction SilentlyContinue
+      $token = Read-Host -AsSecureString -Prompt 'GitHub token'
+      Set-Content -NoNewline -Path "$dir\github-token" -Value (New-Object Net.NetworkCredential '', $token).Password
+  }
   ```
 
-runnerd reads the token every time it registers a runner, so a rotated token needs no restart.
+runnerd reads the token every time it registers a runner, so a rotated token needs no restart: store the new one
+with the same commands.
 
 ## Setup: Mac
 
