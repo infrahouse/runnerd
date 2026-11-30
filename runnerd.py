@@ -34,7 +34,7 @@ import urllib.error
 import urllib.request
 import uuid
 from types import TracebackType
-from typing import Iterator, List, Optional, Tuple, Type
+from typing import Dict, Iterator, List, Optional, Tuple, Type
 
 API_URL = "https://api.github.com"
 SNAPSHOT = "clean"
@@ -362,12 +362,31 @@ class Multipass:
             time.sleep(10)
         LOG.error("multipassd still doesn't answer after the restart")
 
+    def states(self) -> Dict[str, str]:
+        """
+        Every instance's state, by name, from multipass list.
+
+        Not multipass info: when info fails, its exit code doesn't tell a missing instance from a multipassd that
+        didn't answer, and runnerd must not take the one for the other. list fails only in the second case.
+
+        :return: the state (Running, Stopped, Unknown, ...) of each instance there is.
+        :raises MultipassError: when multipass fails, times out, or prints something that isn't its JSON list.
+        """
+        result = self.run("list", "--format", "json")
+        try:
+            return {instance["name"]: instance["state"] for instance in json.loads(result.stdout)["list"]}
+        except (ValueError, KeyError, TypeError) as error:
+            raise MultipassError(f"multipass list --format json printed something unexpected: {error!r}") from error
+
     def state(self, name: str) -> Optional[str]:
-        """The instance's state (Running, Stopped, ...), or None when there is no such instance."""
-        result = self.run("info", name, "--format", "json", check=False)
-        if result.returncode != 0:
-            return None
-        return json.loads(result.stdout)["info"][name]["state"]
+        """
+        The instance's state.
+
+        :param name: the instance.
+        :return: its state (Running, Stopped, ...), or None when there is no such instance.
+        :raises MultipassError: when multipass can't say (see states()).
+        """
+        return self.states().get(name)
 
     def launch(self, name: str, config: Config) -> None:
         # Booting several slots at once can take Multipass well past the 120 s other commands get: wait as long as it
@@ -720,8 +739,15 @@ def run(config: Config, multipass: Multipass) -> int:
 
 
 def status(config: Config, multipass: Multipass) -> int:
+    """
+    Prints each slot's state, or absent.
+
+    :return: 0.
+    :raises MultipassError: when multipass can't list the instances; status doesn't report them all absent then.
+    """
+    states = multipass.states()
     for name in config.slot_names():
-        print(f"{name:<20} {multipass.state(name) or 'absent'}")
+        print(f"{name:<20} {states.get(name, 'absent')}")
     return 0
 
 
