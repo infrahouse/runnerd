@@ -85,7 +85,8 @@ Leave `dynamic_memory` out to give every slot its fixed `memory`. Multipass on t
 
 runnerd needs a token that may register and remove the organization's self-hosted runners: a fine-grained personal
 access token, resource owner **your organization**, organization permission **Self-hosted runners: Read and write**,
-nothing else. Keep it on the host only.
+nothing else. The account that creates it must have admin access to the organization: GitHub refuses runner
+registration to anyone else, whatever the token's permissions. Keep the token on the host only.
 
 - Mac, in the login keychain (`token_command` in `mac.json` reads it):
 
