@@ -13,7 +13,7 @@ Commands:
   destroy  delete the slots
 
 Stopping `run`: the first SIGINT or SIGTERM drains (no new runners; idle ones are deregistered; busy ones finish their
-job), a second one stops at once and fails the jobs in progress.
+job), a second one stops at once and fails the jobs in progress, without waiting for a slot busy with its VM.
 
 Python 3.9 or later, standard library only.
 """
@@ -34,7 +34,7 @@ import time
 import urllib.error
 import urllib.request
 import uuid
-from types import TracebackType
+from types import FrameType, TracebackType
 from typing import Dict, Iterator, List, Optional, Tuple, Type
 
 API_URL = "https://api.github.com"
@@ -86,6 +86,8 @@ case "${1:-}" in
 esac
 """
 POWER_POLL_SECONDS = 30
+# While draining, run checks this often whether the slots have stopped.
+DRAIN_POLL_SECONDS = 1
 # A multipass command that doesn't say otherwise gets this long; past it, it's killed and the slot retries.
 MULTIPASS_TIMEOUT_SECONDS = 120
 LAUNCH_TIMEOUT_SECONDS = 1800
@@ -882,69 +884,116 @@ def remove_leftover_runners(config: Config, github: GitHub) -> None:
             github.delete(runner["id"])
 
 
+class Pool:
+    """
+    The slots of `run`, and how they stop. The first SIGINT or SIGTERM drains: no new runners, idle ones are
+    deregistered, busy ones finish their job. A second one stops at once, failing the jobs in progress.
+    """
+
+    def __init__(self, config: Config, slots: List[Slot], draining: threading.Event):
+        """
+        :param config: the host's settings.
+        :param slots: the slots, not started yet, which share draining.
+        :param draining: set once the slots are to drain.
+        """
+        self.config = config
+        self.slots = slots
+        self.draining = draining
+        # Set by the second signal: serve() returns without waiting for the slots.
+        self.stopping = threading.Event()
+        # A slot's thread ended before draining began: serve() returns 1.
+        self.failed = False
+
+    def drain(self) -> None:
+        """Drains the slots, and releases their idle runners in the background."""
+        self.draining.set()
+        threading.Thread(target=self.release_idle, daemon=True).start()
+
+    def on_signal(self, signum: int, _frame: Optional[FrameType]) -> None:
+        """
+        SIGINT and SIGTERM: the first drains, the second stops at once.
+
+        :param signum: the signal.
+        """
+        if not self.draining.is_set():
+            LOG.info("signal %d: draining (busy runners finish their job; again to stop now)", signum)
+            self.drain()
+        else:
+            LOG.info("signal %d: stopping now", signum)
+            self.stopping.set()
+            for slot in self.slots:
+                slot.kill()
+
+    def release_idle(self) -> None:
+        """Deregisters every slot's runner that no job has reached yet. A slot GitHub fails for is logged."""
+        for slot in self.slots:
+            try:
+                slot.release_if_idle()
+            except GitHubError:
+                LOG.exception("[%s] could not release its runner", slot.slot)
+
+    def serve(self) -> int:
+        """
+        Starts the slots, and waits until they have all stopped after draining, or a second signal.
+
+        :return: 0, or 1 when a slot stopped on an error it can't retry: launchd or the scheduled task then starts
+            runnerd again.
+        """
+        for slot in self.slots:
+            slot.start()
+        was_on_ac = True
+        while any(slot.is_alive() for slot in self.slots):
+            if self.stopping.is_set():
+                # Not waiting for a slot that is restoring, booting or stopping its VM: its thread ends with the
+                # process. The next run stops and restores every slot before it serves.
+                busy = [slot.slot for slot in self.slots if slot.is_alive()]
+                LOG.info("stopping now, without waiting for %s", ", ".join(busy))
+                break
+            if not self.draining.is_set() and not all(slot.is_alive() for slot in self.slots):
+                # A slot's thread ends only once draining starts: one that ended sooner stopped on an error it can't
+                # retry, which log_uncaught_in_thread logged. Drain, and exit non-zero to be started again.
+                LOG.error("a slot stopped on an unexpected error: draining, to exit and be restarted")
+                self.failed = True
+                self.drain()
+            if self.config.require_ac_power and not self.draining.is_set():
+                now_on_ac = on_ac_power()
+                if was_on_ac and not now_on_ac:
+                    LOG.info("on battery: releasing idle runners")
+                    self.release_idle()
+                was_on_ac = now_on_ac
+            time.sleep(DRAIN_POLL_SECONDS if self.draining.is_set() else POWER_POLL_SECONDS)
+        return 1 if self.failed else 0
+
+
 def run(config: Config, multipass: Multipass) -> int:
+    """
+    Keeps every slot serving jobs until stopped (see Pool).
+
+    :return: Pool.serve()'s exit code.
+    """
     github = GitHub(config)
     if sys.platform == "win32":
         multipass.recover_slots = config.slot_names()
         multipass.hyperv = True
         multipass.dynamic_memory = config.dynamic_memory
     draining = threading.Event()
-    slots = [Slot(name, config, multipass, github, draining) for name in config.slot_names()]
-
-    def release_idle() -> None:
-        for slot in slots:
-            try:
-                slot.release_if_idle()
-            except GitHubError:
-                LOG.exception("[%s] could not release its runner", slot.slot)
-
-    def on_signal(signum, _frame) -> None:
-        if not draining.is_set():
-            LOG.info("signal %d: draining (busy runners finish their job; again to stop now)", signum)
-            draining.set()
-            threading.Thread(target=release_idle, daemon=True).start()
-        else:
-            LOG.info("signal %d: stopping now", signum)
-            for slot in slots:
-                slot.kill()
-
-    signal.signal(signal.SIGINT, on_signal)
-    signal.signal(signal.SIGTERM, on_signal)
+    pool = Pool(config, [Slot(name, config, multipass, github, draining) for name in config.slot_names()], draining)
+    signal.signal(signal.SIGINT, pool.on_signal)
+    signal.signal(signal.SIGTERM, pool.on_signal)
 
     if sys.platform == "darwin":
         # Keeps the Mac awake on AC power for as long as runnerd runs. A closed lid without an external display
         # still sleeps it; the slots then lose their jobs, which the workflows rerun.
         subprocess.Popen(["/usr/bin/caffeinate", "-s", "-w", str(os.getpid())])  # pylint: disable=consider-using-with
 
-    LOG.info("%d slots, labels %s", len(slots), ",".join(config.labels))
+    LOG.info("%d slots, labels %s", len(pool.slots), ",".join(config.labels))
     try:
         remove_leftover_runners(config, github)
     except GitHubError:
         # Right after boot the network may not be up yet. The leftovers are only clutter, and GitHub drops offline
         # runners on its own; the slots retry their own GitHub calls.
         LOG.exception("could not remove leftover runners; carrying on")
-    for slot in slots:
-        slot.start()
-
-    was_on_ac = True
-    failed = False
-    while any(slot.is_alive() for slot in slots):
-        if not draining.is_set() and not all(slot.is_alive() for slot in slots):
-            # A slot's thread ends only once draining starts: one that ended sooner stopped on an error it can't
-            # retry, which log_uncaught_in_thread logged. Drain, and exit non-zero for launchd or the scheduled task
-            # to start runnerd again.
-            LOG.error("a slot stopped on an unexpected error: draining, to exit and be restarted")
-            failed = True
-            draining.set()
-            threading.Thread(target=release_idle, daemon=True).start()
-        if config.require_ac_power and not draining.is_set():
-            now_on_ac = on_ac_power()
-            if was_on_ac and not now_on_ac:
-                LOG.info("on battery: releasing idle runners")
-                release_idle()
-            was_on_ac = now_on_ac
-        time.sleep(1 if draining.is_set() else POWER_POLL_SECONDS)
-    return 1 if failed else 0
+    return pool.serve()
 
 
 def status(config: Config, multipass: Multipass) -> int:
