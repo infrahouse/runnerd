@@ -8,7 +8,7 @@ import threading
 import pytest
 
 import runnerd
-from runnerd import RUN_ONCE, Multipass, main
+from runnerd import RUNNER_SCRIPT, Multipass, main
 
 
 class FakeSession:
@@ -56,11 +56,11 @@ def test_runner_makes_the_script_once_and_close_removes_it(cli, made_dirs, monke
     multipass.runner("mac-1", "jit")
     multipass.runner("mac-2", "jit")
     assert len(made_dirs) == 1
-    with open(os.path.join(made_dirs[0], "run-once.sh"), "rb") as script:
-        assert script.read() == RUN_ONCE.encode()
+    with open(os.path.join(made_dirs[0], "runner.sh"), "rb") as script:
+        assert script.read() == RUNNER_SCRIPT.encode()
     transfers = [options["cwd"] for call, options in zip(cli.calls, cli.options) if call[0] == "transfer"]
     assert transfers == [made_dirs[0], made_dirs[0]]
-    assert cli.commands("transfer")[0] == ["transfer", "run-once.sh", "mac-1:/tmp/run-once.sh"]
+    assert cli.commands("transfer")[0] == ["transfer", "runner.sh", "mac-1:/tmp/runner.sh"]
     multipass.close()
     assert not os.path.exists(made_dirs[0])
     multipass.close()

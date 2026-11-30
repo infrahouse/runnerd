@@ -41,22 +41,49 @@ API_URL = "https://api.github.com"
 SNAPSHOT = "clean"
 # setup-runner-slot in base.yaml writes it last; a slot without it isn't usable.
 READY_MARKER = "/var/lib/runner-slot/ready"
-RUN_ONCE_PATH = "/tmp/run-once.sh"
-# Runs the runner for one job with its output in a file, and follows the file until the runner exits (tail --pid).
-# The session that runs this script ends when the runner does, whatever the job left running.
-RUN_ONCE = """#!/bin/bash
+RUNNER_SCRIPT_NAME = "runner.sh"
+RUNNER_SCRIPT_PATH = "/tmp/runner.sh"
+# The runner's side of a slot, run as the runner user (see Multipass.runner, follow and runner_alive):
+#   run <jitconfig>  runs the runner for one job with its output in a file, records its process ID, and follows the
+#                    file until the runner exits (tail --pid). The session ends when the runner does, whatever the job
+#                    left running.
+#   alive            prints "alive" while that runner runs, "gone" once it doesn't.
+#   follow           follows the file again until the runner exits: for when the session that ran it dropped.
+RUNNER_SCRIPT = """#!/bin/bash
 set -u
-# There is no EC2 instance metadata service here. Without this, every AWS SDK client a job creates without credentials
-# first waits about 2 s for one to answer; the jobs' processes inherit it from the runner.
-export AWS_EC2_METADATA_DISABLED=true
-# UTC, as on GitHub's and the organization's runners. A slot built before base.yaml set the time zone has the
-# host's.
-export TZ=UTC
 log=/home/runner/runner.log
-/home/runner/actions-runner/run.sh --jitconfig "$1" > "$log" 2>&1 < /dev/null &
-pid=$!
-tail -n +1 -F --pid="$pid" "$log" 2> /dev/null
-wait "$pid"
+pidfile=/tmp/runner.pid
+case "${1:-}" in
+    run)
+        # There is no EC2 instance metadata service here. Without this, every AWS SDK client a job creates without
+        # credentials first waits about 2 s for one to answer; the jobs' processes inherit it from the runner.
+        export AWS_EC2_METADATA_DISABLED=true
+        # UTC, as on GitHub's and the organization's runners. A slot built before base.yaml set the time zone has
+        # the host's.
+        export TZ=UTC
+        /home/runner/actions-runner/run.sh --jitconfig "$2" > "$log" 2>&1 < /dev/null &
+        pid=$!
+        echo "$pid" > "$pidfile"
+        tail -n +1 -F --pid="$pid" "$log" 2> /dev/null
+        wait "$pid"
+        ;;
+    alive)
+        # The recorded process, while it is still the runner's run.sh: a process ID is reused once it's free.
+        pid=$(cat "$pidfile" 2> /dev/null)
+        if [ -n "$pid" ] && grep -qa actions-runner/run.sh "/proc/$pid/cmdline" 2> /dev/null; then
+            echo alive
+        else
+            echo gone
+        fi
+        ;;
+    follow)
+        tail -n 0 -F --pid="$(cat "$pidfile")" "$log" 2> /dev/null
+        ;;
+    *)
+        echo "usage: $0 run <jitconfig> | alive | follow" >&2
+        exit 2
+        ;;
+esac
 """
 POWER_POLL_SECONDS = 30
 # A multipass command that doesn't say otherwise gets this long; past it, it's killed and the slot retries.
@@ -245,17 +272,19 @@ class Multipass:
         self.timeouts_in_a_row = 0
         # monotonic() counts from boot: 0.0 here would hold off a recovery in the first minutes after one.
         self.last_recovery: Optional[float] = None
+        # How many recoveries have turned the slots' VMs off: a runner that started before the last one is gone.
+        self.recoveries = 0
         self.recovery_lock = threading.Lock()
         # The runners' multipass exec sessions, which a recovery ends: see recover().
         self.sessions: List[subprocess.Popen] = []
         self.sessions_lock = threading.Lock()
-        # The host directory holding RUN_ONCE for multipass transfer: made by the first runner that needs it, and
+        # The host directory holding RUNNER_SCRIPT for multipass transfer: made by the first runner that needs it, and
         # removed by close(). None until then, so build, status and destroy leave nothing behind.
         self._script_dir: Optional[str] = None
         self._script_lock = threading.Lock()
 
     def close(self) -> None:
-        """Removes the host directory that held RUN_ONCE, if a runner made one. runnerd calls it on its way out."""
+        """Removes the host directory that held RUNNER_SCRIPT, if a runner made one. runnerd calls it on its way out."""
         with self._script_lock:
             directory, self._script_dir = self._script_dir, None
         if directory is None:
@@ -360,7 +389,10 @@ class Multipass:
             return
         # The runners' VMs are off now, but their multipass exec sessions don't end on their own: each slot would
         # wait on its session forever and never serve again. Ending them lets every slot deregister its runner,
-        # restore and boot its VM, and register a new one.
+        # restore and boot its VM, and register a new one. Counted first, so that a slot whose session ends here
+        # knows its runner went with the VM (see Slot._runner_still_runs).
+        with self.recovery_lock:
+            self.recoveries += 1
         with self.sessions_lock:
             sessions, self.sessions = self.sessions, []
         for session in sessions:
@@ -536,18 +568,70 @@ class Multipass:
 
     def runner(self, name: str, jit_config: str) -> subprocess.Popen:
         """
-        Starts the runner in the slot; the process ends when the runner does. Never logs the JIT configuration.
+        Starts the runner in the slot, in a session that normally ends when the runner does. Never logs the JIT
+        configuration.
 
-        The runner doesn't write to this session directly: RUN_ONCE puts its output in a file and follows the file until
-        the runner exits. A process a job leaves behind inherits the file, not the session, so it can't hold the session
-        open after the runner has gone.
+        The runner doesn't write to this session directly: RUNNER_SCRIPT puts its output in a file and follows the
+        file until the runner exits. A process a job leaves behind inherits the file, not the session, so it can't
+        hold the session open after the runner has gone. The session can still drop while the runner runs, though:
+        see runner_alive() and follow().
+
+        :param name: the slot.
+        :param jit_config: the runner's encoded just-in-time configuration.
+        :return: the session, whose output is the runner's.
+        :raises MultipassError: when the script can't be transferred or multipass can't start.
         """
         # multipass exec on Windows never closes the remote end's standard input, so nothing here relies on it: the
         # script goes in with multipass transfer, and every multipass command gets an empty standard input.
-        self.run("transfer", "run-once.sh", f"{name}:{RUN_ONCE_PATH}", timeout=60, cwd=self._script_directory())
+        self.run(
+            "transfer",
+            RUNNER_SCRIPT_NAME,
+            f"{name}:{RUNNER_SCRIPT_PATH}",
+            timeout=60,
+            cwd=self._script_directory(),
+        )
+        return self._session(name, "run", jit_config)
+
+    def follow(self, name: str) -> subprocess.Popen:
+        """
+        Follows the runner that runner() started in the slot again, in a new session that ends when the runner does.
+
+        For when runner()'s session ended while the runner still runs (see runner_alive()): its job goes on.
+
+        :param name: the slot.
+        :return: the session, whose output is the runner's from now on.
+        :raises MultipassError: when multipass can't start.
+        """
+        return self._session(name, "follow")
+
+    def runner_alive(self, name: str) -> bool:
+        """
+        Whether the runner that runner() started in the slot still runs.
+
+        The slot answers with a word, not an exit code: a failed multipass exec mustn't read as either answer.
+
+        :param name: the slot.
+        :return: True while the runner runs, False once it has exited.
+        :raises MultipassError: when the slot can't be asked, or answers anything else.
+        """
+        result = self.run("exec", name, "--", "sudo", "-u", "runner", "-H", "bash", RUNNER_SCRIPT_PATH, "alive")
+        answer = result.stdout.strip()
+        if answer not in ("alive", "gone"):
+            raise MultipassError(f"asked whether {name}'s runner still runs, the slot answered {answer!r}")
+        return answer == "alive"
+
+    def _session(self, name: str, *args: str) -> subprocess.Popen:
+        """
+        Runs RUNNER_SCRIPT in the slot as the runner user, in a multipass exec session that recover() can end.
+
+        :param name: the slot.
+        :param args: the script's mode and its arguments.
+        :return: the session, with the script's output, standard error included, as text.
+        :raises MultipassError: when multipass can't start.
+        """
         try:
             session = subprocess.Popen(  # pylint: disable=consider-using-with
-                [self.path, "exec", name, "--", "sudo", "-u", "runner", "-H", "bash", RUN_ONCE_PATH, jit_config],
+                [self.path, "exec", name, "--", "sudo", "-u", "runner", "-H", "bash", RUNNER_SCRIPT_PATH, *args],
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT,
@@ -564,7 +648,7 @@ class Multipass:
 
     def _script_directory(self) -> str:
         """
-        The host directory holding RUN_ONCE, with Unix line endings, made on first use.
+        The host directory holding RUNNER_SCRIPT, with Unix line endings, made on first use.
 
         runner() transfers the script by its relative name, from this directory: a Windows path's drive letter would
         read as an instance name.
@@ -574,9 +658,9 @@ class Multipass:
         with self._script_lock:
             if self._script_dir is None:
                 directory = tempfile.mkdtemp(prefix="runnerd-")
-                path = os.path.join(directory, "run-once.sh")
+                path = os.path.join(directory, RUNNER_SCRIPT_NAME)
                 with open(path, "w", encoding="utf-8", newline="\n") as script:
-                    script.write(RUN_ONCE)
+                    script.write(RUNNER_SCRIPT)
                 self._script_dir = directory
             return self._script_dir
 
@@ -604,6 +688,8 @@ class Slot(threading.Thread):
         self.lock = threading.Lock()
         self.runner_id: Optional[int] = None
         self.process: Optional[subprocess.Popen] = None
+        # Set by kill(), the second stop signal: the slot stops waiting on its runner.
+        self.killed = threading.Event()
 
     def run(self) -> None:
         while not self.draining.is_set():
@@ -663,13 +749,15 @@ class Slot(threading.Thread):
             self.github.delete(runner_id)
             return
         try:
-            process = self.multipass.runner(self.slot, jit_config)
-            with self.lock:
-                self.process = process
-            for line in process.stdout:
-                LOG.info("[%s] %s", self.slot, line.rstrip())
-            returncode = process.wait()
-            LOG.info("[%s] runner %s exited %d", self.slot, runner_name, returncode)
+            recoveries = self.multipass.recoveries
+            self._follow(self.multipass.runner(self.slot, jit_config), runner_name)
+            while self._runner_still_runs(runner_id, recoveries):
+                LOG.warning(
+                    "[%s] the session to runner %s ended, but the runner still runs: following it again",
+                    self.slot,
+                    runner_name,
+                )
+                self._follow(self.multipass.follow(self.slot), runner_name)
         finally:
             with self.lock:
                 self.runner_id, self.process = None, None
@@ -687,10 +775,61 @@ class Slot(threading.Thread):
             process.terminate()
 
     def kill(self) -> None:
+        """Stops now: ends the runner's session, failing its job, and the slot stops waiting on the runner."""
+        self.killed.set()
         with self.lock:
             process = self.process
         if process is not None and process.poll() is None:
             process.terminate()
+
+    def _follow(self, process: subprocess.Popen, runner_name: str) -> None:
+        """
+        Logs a session's output, the runner's, until the session ends.
+
+        :param process: the session, from Multipass.runner() or follow().
+        :param runner_name: the runner's name, for the log.
+        """
+        with self.lock:
+            self.process = process
+        for line in process.stdout:
+            LOG.info("[%s] %s", self.slot, line.rstrip())
+        returncode = process.wait()
+        LOG.info("[%s] the session to runner %s exited %d", self.slot, runner_name, returncode)
+
+    def _runner_still_runs(self, runner_id: int, recoveries: int) -> bool:
+        """
+        After a session to the runner ended: whether the runner still runs, so that the slot follows it again instead
+        of restoring the slot under its job. A dropped multipass exec session ends while the runner goes on.
+
+        Asks until it gets an answer, every RETRY_SECONDS: restoring the slot on a guess could end a running job.
+
+        :param runner_id: the runner's ID at GitHub.
+        :param recoveries: Multipass.recoveries when the runner started.
+        :return: True while the runner runs and is still registered; False once it has exited, was released
+            (deregistered by release_if_idle), or went with the VM in a recovery, and when kill() stops the slot.
+        """
+        while not self.killed.is_set():
+            if self.multipass.recoveries != recoveries:
+                return False
+            try:
+                state = self.multipass.state(self.slot)
+                if state in (None, "Stopped"):
+                    return False
+                if state != "Running":
+                    raise MultipassError(f"{self.slot} is {state}")
+                if not self.multipass.runner_alive(self.slot):
+                    return False
+                return self.github.busy(runner_id) is not None
+            except (MultipassError, GitHubError) as error:
+                LOG.warning(
+                    "[%s] can't tell whether runner %d still runs (%s): asking again in %d s",
+                    self.slot,
+                    runner_id,
+                    error,
+                    RETRY_SECONDS,
+                )
+                self.killed.wait(RETRY_SECONDS)
+        return False
 
 
 def build(config: Config, multipass: Multipass, force: bool) -> int:

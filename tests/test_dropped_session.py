@@ -1,0 +1,265 @@
+"""Tests for a runner whose multipass exec session drops: the slot follows it again instead of restoring under it."""
+
+import logging
+import subprocess
+import threading
+import time
+from typing import List
+
+import pytest
+
+import runnerd
+from runnerd import RUNNER_SCRIPT, GitHubError, Multipass, MultipassError, Slot
+
+
+class FakeProcess:
+    """A finished multipass exec session: its output, and its exit code."""
+
+    def __init__(self, lines: List[str], returncode: int) -> None:
+        self.stdout = list(lines)
+        self.returncode = returncode
+        self.killed = False
+
+    def wait(self) -> int:
+        """The session's exit code."""
+        return self.returncode
+
+    def poll(self) -> int:
+        """Finished."""
+        return self.returncode
+
+    def terminate(self) -> None:
+        """Nothing to end."""
+
+    def kill(self) -> None:
+        """Records the kill."""
+        self.killed = True
+
+
+class FakeMultipass:
+    """
+    The Multipass methods serve_one_job() calls. The answers to state() and runner_alive() come from lists, in order;
+    an exception in a list is raised. events records the calls, shared with FakeGitHub.
+    """
+
+    def __init__(self, events: list, alive: list, states: list = ()) -> None:
+        self.events = events
+        self.alive = list(alive)
+        self.states = list(states)
+        self.recoveries = 0
+
+    def runner(self, name, jit_config):
+        """The first session: it ends with exit code 255, as a dropped multipass exec does."""
+        self.events.append("runner")
+        return FakeProcess(["Listening for Jobs", "Running job: test"], 255)
+
+    def follow(self, name):
+        """A later session, which ends when the runner does."""
+        self.events.append("follow")
+        return FakeProcess(["Job test completed with result: Succeeded"], 0)
+
+    def state(self, name):
+        """The next state in states; Running once they run out."""
+        answer = self.states.pop(0) if self.states else "Running"
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
+
+    def runner_alive(self, name):
+        """The next answer in alive."""
+        self.events.append("alive?")
+        answer = self.alive.pop(0)
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
+
+
+class FakeGitHub:
+    """The GitHub methods serve_one_job() calls: runner 7, registered (busy) as long as busy says."""
+
+    def __init__(self, events: list, busy: list = (True,)) -> None:
+        self.events = events
+        self.busy_answers = list(busy)
+
+    def jit_config(self, name):
+        """Runner 7's configuration."""
+        return 7, "encoded-jit-config"
+
+    def busy(self, runner_id):
+        """The next answer in busy; the last one repeats."""
+        answer = self.busy_answers.pop(0) if len(self.busy_answers) > 1 else self.busy_answers[0]
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
+
+    def delete(self, runner_id):
+        """Records the deregistration."""
+        self.events.append("delete")
+
+
+def make_slot(multipass, github) -> Slot:
+    """A slot named mac-1 on the fakes, not draining."""
+    return Slot("mac-1", None, multipass, github, threading.Event())
+
+
+@pytest.fixture(autouse=True)
+def no_retry_wait(monkeypatch):
+    """The slot asks again at once instead of after a minute."""
+    monkeypatch.setattr(runnerd, "RETRY_SECONDS", 0)
+
+
+def test_runner_that_exited_is_not_followed():
+    """When the session ends because the runner exited, the slot deregisters it and moves on."""
+    events: list = []
+    make_slot(FakeMultipass(events, alive=[False]), FakeGitHub(events)).serve_one_job()
+    assert events == ["runner", "alive?", "delete"]
+
+
+def test_dropped_session_is_followed_until_the_runner_exits(caplog):
+    """A session that drops while the runner runs is followed again; the runner is deregistered only after that."""
+    caplog.set_level(logging.INFO, logger="runnerd")
+    events: list = []
+    make_slot(FakeMultipass(events, alive=[True, False]), FakeGitHub(events)).serve_one_job()
+    assert events == ["runner", "alive?", "follow", "alive?", "delete"]
+    assert "the runner still runs: following it again" in caplog.text
+    assert "Job test completed" in caplog.text
+
+
+def test_released_runner_is_not_followed():
+    """A runner that still runs but was deregistered (released while idle) isn't followed."""
+    events: list = []
+    make_slot(FakeMultipass(events, alive=[True]), FakeGitHub(events, busy=[None])).serve_one_job()
+    assert events == ["runner", "alive?", "delete"]
+
+
+def test_stopped_vm_means_the_runner_is_gone():
+    """A slot whose VM is stopped has no runner left; the slot doesn't ask the VM."""
+    events: list = []
+    make_slot(FakeMultipass(events, alive=[], states=["Stopped"]), FakeGitHub(events)).serve_one_job()
+    assert events == ["runner", "delete"]
+
+
+@pytest.mark.parametrize(
+    "states, alive, busy",
+    [
+        ([MultipassError("list timed out")], [False], [True]),
+        (["Unknown"], [False], [True]),
+        ([], [MultipassError("exec failed"), False], [True]),
+        ([], [True, False], [GitHubError("no network"), True]),
+    ],
+)
+def test_asks_again_until_it_can_tell(caplog, states, alive, busy):
+    """When multipass or GitHub can't tell whether the runner still runs, the slot asks again; it never guesses."""
+    events: list = []
+    make_slot(FakeMultipass(events, alive=alive, states=states), FakeGitHub(events, busy=busy)).serve_one_job()
+    assert events[-1] == "delete"
+    assert "can't tell whether runner 7 still runs" in caplog.text
+
+
+def test_recovery_means_the_runner_is_gone():
+    """A recovery during the session turned the VM off: the runner went with it, and the slot doesn't ask the VM."""
+    events: list = []
+    multipass = FakeMultipass(events, alive=[])
+    started = multipass.runner
+
+    def runner_then_recovery(name, jit_config):
+        session = started(name, jit_config)
+        multipass.recoveries += 1
+        return session
+
+    multipass.runner = runner_then_recovery
+    make_slot(multipass, FakeGitHub(events)).serve_one_job()
+    assert events == ["runner", "delete"]
+
+
+def test_kill_ends_the_wait(monkeypatch):
+    """The second stop signal (kill) ends a slot's wait for an answer at once."""
+    monkeypatch.setattr(runnerd, "RETRY_SECONDS", 30)
+    events: list = []
+    slot = make_slot(FakeMultipass(events, alive=[], states=[MultipassError("timeout")] * 10), FakeGitHub(events))
+    thread = threading.Thread(target=slot.serve_one_job)
+    thread.start()
+    time.sleep(0.2)
+    slot.kill()
+    thread.join(timeout=5)
+    assert not thread.is_alive()
+    assert events == ["runner", "delete"]
+
+
+@pytest.mark.parametrize("stdout, expected", [("alive\n", True), ("gone\n", False)])
+def test_runner_alive_reads_the_slots_answer(cli, stdout, expected):
+    """runner_alive() asks the slot's script, as the runner user, and reads its one-word answer."""
+    cli.exec_stdout = stdout
+    assert Multipass("multipass").runner_alive("mac-1") is expected
+    assert cli.commands("exec") == [
+        ["exec", "mac-1", "--", "sudo", "-u", "runner", "-H", "bash", "/tmp/runner.sh", "alive"]
+    ]
+
+
+@pytest.mark.parametrize("stdout", ["", "sudo: unknown user runner", "alive\ngone"])
+def test_runner_alive_doesnt_guess(cli, stdout):
+    """Any other answer is a MultipassError: neither alive nor gone."""
+    cli.exec_stdout = stdout
+    with pytest.raises(MultipassError, match="the slot answered"):
+        Multipass("multipass").runner_alive("mac-1")
+
+
+def test_runner_alive_when_exec_fails(cli):
+    """A failed multipass exec is a MultipassError, not a runner that's gone."""
+    cli.failures["exec"] = (2, "exec failed: ssh connection failed")
+    with pytest.raises(MultipassError, match="ssh connection failed"):
+        Multipass("multipass").runner_alive("mac-1")
+
+
+def test_sessions_run_the_script(cli, monkeypatch):
+    """runner() runs the script's run mode with the JIT configuration, follow() its follow mode, both as runner."""
+    started = []
+    monkeypatch.setattr(runnerd.subprocess, "Popen", lambda argv, **kwargs: started.append(argv) or FakeProcess([], 0))
+    multipass = Multipass("multipass")
+    multipass.runner("mac-1", "encoded-jit-config")
+    multipass.follow("mac-1")
+    multipass.close()
+    prefix = ["multipass", "exec", "mac-1", "--", "sudo", "-u", "runner", "-H", "bash", "/tmp/runner.sh"]
+    assert started == [prefix + ["run", "encoded-jit-config"], prefix + ["follow"]]
+
+
+def test_recovery_is_counted_before_sessions_end(cli):
+    """recover() counts itself, then ends the runners' sessions, so their slots know the runners are gone."""
+    multipass = Multipass("multipass", recover_slots=["windows-1"])
+    session = FakeProcess([], 0)
+    session.poll = lambda: None
+    multipass.sessions = [session]
+    multipass.recover()
+    assert multipass.recoveries == 1
+    assert session.killed
+
+
+def run_script(tmp_path, *args: str) -> subprocess.CompletedProcess:
+    """
+    Runs RUNNER_SCRIPT with its process ID file in tmp_path.
+
+    :param args: the mode and its arguments.
+    :return: the finished script.
+    """
+    script = tmp_path / "runner.sh"
+    script.write_text(RUNNER_SCRIPT.replace("/tmp/runner.pid", str(tmp_path / "runner.pid")), encoding="utf-8")
+    return subprocess.run(["bash", str(script), *args], capture_output=True, text=True, check=False, timeout=10)
+
+
+def test_script_is_valid_bash():
+    """The script parses."""
+    subprocess.run(["bash", "-n"], input=RUNNER_SCRIPT, text=True, check=True)
+
+
+def test_script_alive_without_a_runner(tmp_path):
+    """With no runner recorded, or one that isn't run.sh, alive answers gone."""
+    assert run_script(tmp_path, "alive").stdout == "gone\n"
+    (tmp_path / "runner.pid").write_text("1\n", encoding="utf-8")
+    assert run_script(tmp_path, "alive").stdout == "gone\n"
+
+
+def test_script_refuses_an_unknown_mode(tmp_path):
+    """A mode the script doesn't have is an error."""
+    result = run_script(tmp_path, "restart")
+    assert result.returncode == 2
+    assert "usage" in result.stderr
