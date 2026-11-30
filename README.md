@@ -206,9 +206,16 @@ with the same commands.
    ```powershell
    $python = 'C:\Program Files\Python313\python.exe'
    $user = "$env:USERDOMAIN\$env:USERNAME"
-   $task = Get-Content -Raw -Path C:\runnerd\runnerd-task.xml
-   $task.Replace('__USER__', $user).Replace('__PYTHON__', $python).Replace('encoding="UTF-8"', 'encoding="UTF-16"') |
-     Set-Content -Path "$env:TEMP\runnerd-task.xml" -Encoding Unicode
+   $task = New-Object Xml.XmlDocument
+   $task.Load('C:\runnerd\runnerd-task.xml')
+   $ns = New-Object Xml.XmlNamespaceManager $task.NameTable
+   $ns.AddNamespace('t', $task.DocumentElement.NamespaceURI)
+   # As the elements' text, so that XML escapes them: a path such as C:\R&D\python.exe is fine.
+   $task.SelectSingleNode('/t:Task/t:Principals/t:Principal/t:UserId', $ns).InnerText = $user
+   $task.SelectSingleNode('/t:Task/t:Actions/t:Exec/t:Command', $ns).InnerText = $python
+   # Save writes the encoding the declaration names: UTF-16, as in Task Scheduler's own exports.
+   $task.FirstChild.Encoding = 'UTF-16'
+   $task.Save("$env:TEMP\runnerd-task.xml")
    & 'C:\Windows\System32\schtasks.exe' /Create /F /TN runnerd /XML "$env:TEMP\runnerd-task.xml" /RU $user /RP *
    & 'C:\Windows\System32\schtasks.exe' /Run /TN runnerd
    ```
