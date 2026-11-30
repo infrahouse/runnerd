@@ -4,7 +4,8 @@
   runnerd as a LaunchAgent: starts at login and restarts if it exits. On logout, launchd's SIGTERM drains it: idle
   runners are deregistered, busy ones get ExitTimeOut seconds to finish.
 
-  A template: __HOME__ stands for your home directory. The README's Mac setup installs it with __HOME__ replaced.
+  A template: __HOME__ stands for your home directory. The README's Mac setup reads it as a plist and replaces
+  __HOME__ in the values; this comment isn't copied.
 -->
 <plist version="1.0">
 <dict>

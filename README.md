@@ -153,8 +153,18 @@ with the same commands.
 
    ```bash
    /bin/mkdir -p "$HOME/Library/LaunchAgents"
-   /usr/bin/sed "s|__HOME__|$HOME|g" "$HOME/runnerd/com.infrahouse.runnerd.plist" \
-     > "$HOME/Library/LaunchAgents/com.infrahouse.runnerd.plist"
+   /usr/bin/python3 - "$HOME" <<'EOF'
+   import plistlib, sys
+   home = sys.argv[1]
+   with open(f"{home}/runnerd/com.infrahouse.runnerd.plist", "rb") as template:
+       agent = plistlib.load(template)
+   # __HOME__ is replaced in the parsed values, not in the file's text: any home path works.
+   agent["ProgramArguments"] = [arg.replace("__HOME__", home) for arg in agent["ProgramArguments"]]
+   for key in ("StandardOutPath", "StandardErrorPath"):
+       agent[key] = agent[key].replace("__HOME__", home)
+   with open(f"{home}/Library/LaunchAgents/com.infrahouse.runnerd.plist", "wb") as agent_file:
+       plistlib.dump(agent, agent_file)
+   EOF
    /bin/launchctl bootstrap "gui/$(/usr/bin/id -u)" "$HOME/Library/LaunchAgents/com.infrahouse.runnerd.plist"
    ```
 
