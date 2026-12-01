@@ -260,9 +260,15 @@ class GitHub:
         code, body = self._request("GET", f"/orgs/{self.config.org}/actions/runners/{runner_id}")
         return None if code == 404 else bool(body["busy"])
 
-    def delete(self, runner_id: int) -> None:
-        """Deregisters the runner; a runner GitHub already removed is fine."""
-        self._request("DELETE", f"/orgs/{self.config.org}/actions/runners/{runner_id}")
+    def delete(self, runner_id: int) -> bool:
+        """
+        Deregisters the runner.
+
+        :return: True when GitHub deleted it; False when it answered 404, which cleanup after a runner has exited
+            takes as done, but which may also be a runner the token can't see.
+        """
+        code, _ = self._request("DELETE", f"/orgs/{self.config.org}/actions/runners/{runner_id}")
+        return code != 404
 
     def runners(self) -> Iterator[dict]:
         """The organization's self-hosted runners, page by page."""
@@ -947,14 +953,18 @@ class Slot(threading.Thread):
     def release_if_idle(self) -> None:
         """
         Deregisters the runner if GitHub says no job has reached it yet, and ends it. A busy one finishes its job, and
-        so does one GitHub doesn't know (404): that can be a token that can't see it, not a runner that's gone.
+        so does one GitHub doesn't know (404), to the question or to the delete: that can be a token that can't see
+        it, not a runner that's gone. The slot stops following it only once GitHub has deleted it.
         """
         with self.lock:
             runner_id = self.runner_id
         if runner_id is None or self.github.busy(runner_id) is not False:
             return
         LOG.info("[%s] releasing idle runner %d", self.slot, runner_id)
-        self.github.delete(runner_id)
+        if not self.github.delete(runner_id):
+            # Not a release the slot can count on: the runner may still be there, and take a job.
+            LOG.warning("[%s] GitHub answered 404 to deleting runner %d: not releasing it", self.slot, runner_id)
+            return
         with self.lock:
             if self.runner_id != runner_id:
                 # The runner exited, and the slot moved on, while GitHub answered.

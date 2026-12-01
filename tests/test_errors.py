@@ -61,6 +61,21 @@ def test_busy_is_none_for_a_runner_github_removed(make_config, monkeypatch):
     assert GitHub(make_config()).busy(7) is None
 
 
+@pytest.mark.parametrize("found", [True, False])
+def test_delete_says_whether_github_deleted_the_runner(make_config, monkeypatch, found):
+    """delete() is True when GitHub deleted the runner (204), and False for a 404, which isn't a confirmed delete."""
+
+    def answer(request, **_kwargs):
+        if not found:
+            raise urllib.error.HTTPError(request.full_url, 404, "Not Found", {}, io.BytesIO(b""))
+        response = FakeResponse(b"")
+        response.status = 204
+        return response
+
+    monkeypatch.setattr(runnerd.urllib.request, "urlopen", answer)
+    assert GitHub(make_config()).delete(7) is found
+
+
 @pytest.mark.parametrize(
     "failure, message",
     [

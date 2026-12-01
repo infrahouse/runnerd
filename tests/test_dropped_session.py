@@ -76,9 +76,10 @@ class FakeMultipass:
 class FakeGitHub:
     """The GitHub methods a slot calls: runner 7, whose busy answer is busy."""
 
-    def __init__(self, events: list, busy: object = True) -> None:
+    def __init__(self, events: list, busy: object = True, deleted: bool = True) -> None:
         self.events = events
         self.busy_answer = busy
+        self.deleted = deleted
 
     def jit_config(self, _name):
         """Runner 7's configuration."""
@@ -90,8 +91,9 @@ class FakeGitHub:
         return self.busy_answer
 
     def delete(self, _runner_id):
-        """Records the deregistration."""
+        """Records the deregistration; deleted says whether GitHub found the runner to delete."""
         self.events.append("delete")
+        return self.deleted
 
 
 def next_answer(answers: list, default: object = None) -> object:
@@ -205,21 +207,29 @@ def test_runner_github_doesnt_know_is_followed():
     assert events == ["runner", "alive?", "follow", "alive?", "delete"]
 
 
-@pytest.mark.parametrize("busy, released", [(False, True), (True, False), (None, False)])
-def test_release_if_idle(busy, released):
+@pytest.mark.parametrize(
+    "busy, deleted, expected",
+    [
+        (False, True, ["busy?", "delete", "terminate"]),
+        (True, True, ["busy?"]),
+        (None, True, ["busy?"]),
+        (False, False, ["busy?", "delete"]),
+    ],
+)
+def test_release_if_idle(busy, deleted, expected):
     """
-    Only a runner GitHub says is idle is released: not a busy one, nor one GitHub doesn't know (404), which may be
-    running a job the token can't see.
+    Only a runner GitHub says is idle, and then deletes, is released: not a busy one, nor one GitHub doesn't know (a
+    404 to the question or to the delete), which may be running a job the token can't see.
     """
     events: list = []
-    slot = make_slot(FakeMultipass(events, alive=[]), FakeGitHub(events, busy=busy))
+    slot = make_slot(FakeMultipass(events, alive=[]), FakeGitHub(events, busy=busy, deleted=deleted))
     session = FakeProcess([], 0)
     session.poll = lambda: None
     session.terminate = lambda: events.append("terminate")
     slot.runner_id, slot.process = 7, session
     slot.release_if_idle()
-    assert slot.released is released
-    assert events == (["busy?", "delete", "terminate"] if released else ["busy?"])
+    assert slot.released is (expected[-1] == "terminate")
+    assert events == expected
 
 
 def test_stopped_vm_means_the_runner_is_gone():
