@@ -133,8 +133,8 @@ def parse_dynamic_memory(raw: dict) -> dict:
     return {"minimum": minimum, "startup": startup, "maximum": maximum, "buffer": buffer}
 
 
-class Config:
-    """The host's settings, from a JSON file (see mac.json and windows.json)."""
+class Config:  # pylint: disable=too-many-instance-attributes
+    """The host's settings, from a JSON file (see mac.json and windows.json): one attribute per setting."""
 
     def __init__(self, path: str):
         with open(path, encoding="utf-8") as config_file:
@@ -171,6 +171,9 @@ class Config:
             raise ValueError("reset is snapshot or relaunch")
 
     def slot_names(self) -> List[str]:
+        """
+        :return: the slots' names, <host>-1 to <host>-<slots>.
+        """
         return [f"{self.host}-{number}" for number in range(1, self.slots + 1)]
 
     def token(self) -> str:
@@ -448,6 +451,13 @@ class Multipass:
         return self.states().get(name)
 
     def launch(self, name: str, config: Config) -> None:
+        """
+        Launches a slot from the config's cloud-init file, and waits until base.yaml's setup has finished in it.
+
+        :param name: the slot.
+        :param config: its image, size and cloud-init file.
+        :raises MultipassError: when the launch or cloud-init fails, or the slot isn't ready after it.
+        """
         # Booting several slots at once can take Multipass well past the 120 s other commands get: wait as long as it
         # does, and a little more.
         self.run(
@@ -478,6 +488,12 @@ class Multipass:
         self.check_ready(name)
 
     def check_ready(self, name: str) -> None:
+        """
+        Checks that base.yaml's setup finished in the slot: it writes READY_MARKER last.
+
+        :param name: the slot.
+        :raises MultipassError: when the marker isn't there, or the slot can't be asked.
+        """
         if self.run("exec", name, "--", "test", "-f", READY_MARKER, check=False).returncode != 0:
             raise MultipassError(
                 f"{name} has no {READY_MARKER}: base.yaml's setup didn't finish; its log: "
@@ -516,9 +532,21 @@ class Multipass:
         self.run("stop", "--force", name, timeout=300)
 
     def start(self, name: str) -> None:
+        """
+        Boots the instance.
+
+        :param name: the instance.
+        :raises MultipassError: when it doesn't start.
+        """
         self.run("start", name, timeout=600)
 
     def snapshot(self, name: str) -> None:
+        """
+        Takes the instance's clean snapshot, which reset() restores before every job. The instance must be stopped.
+
+        :param name: the instance.
+        :raises MultipassError: when the snapshot fails.
+        """
         self.run("snapshot", name, "--name", SNAPSHOT, timeout=600)
 
     def configure_hyperv(self, name: str) -> None:
@@ -536,7 +564,7 @@ class Multipass:
         """
         commands = [f"Set-VM -Name '{name}' -AutomaticStopAction TurnOff -AutomaticStartAction Nothing"]
         if self.dynamic_memory:
-            memory = self.dynamic_memory
+            memory = dict(self.dynamic_memory)
             commands.append(
                 f"Set-VMMemory -VMName '{name}' -DynamicMemoryEnabled $true -StartupBytes {memory['startup']}MB "
                 f"-MinimumBytes {memory['minimum']}MB -MaximumBytes {memory['maximum']}MB -Buffer {memory['buffer']}"
@@ -562,9 +590,21 @@ class Multipass:
             LOG.warning("[%s] could not run PowerShell to configure Hyper-V: %s", name, error)
 
     def restore(self, name: str) -> None:
+        """
+        Restores the instance to its clean snapshot, discarding everything since. The instance must be stopped.
+
+        :param name: the instance.
+        :raises MultipassError: when the restore fails.
+        """
         self.run("restore", f"{name}.{SNAPSHOT}", "--destructive", timeout=600)
 
     def delete(self, name: str) -> None:
+        """
+        Deletes and purges the instance, if it exists.
+
+        :param name: the instance.
+        :raises MultipassError: when multipass can't say whether it exists, or can't delete it.
+        """
         if self.state(name) is not None:
             self.run("delete", "--purge", name, timeout=600)
 
@@ -739,6 +779,12 @@ class Slot(threading.Thread):
             self.multipass.launch(self.slot, self.config)
 
     def serve_one_job(self) -> None:
+        """
+        Registers a one-job runner, runs it in the slot until it exits, and deregisters it.
+
+        :raises MultipassError: when the runner can't be started in the slot.
+        :raises GitHubError: when GitHub can't register or deregister it.
+        """
         runner_name = f"{self.slot}-{uuid.uuid4().hex[:8]}"
         runner_id, jit_config = self.github.jit_config(runner_name)
         LOG.info("[%s] registered %s (runner %d): waiting for a job", self.slot, runner_name, runner_id)
@@ -1010,6 +1056,12 @@ def status(config: Config, multipass: Multipass) -> int:
 
 
 def destroy(config: Config, multipass: Multipass) -> int:
+    """
+    Deletes and purges every slot.
+
+    :return: 0.
+    :raises MultipassError: when a slot can't be deleted.
+    """
     for name in config.slot_names():
         multipass.delete(name)
         LOG.info("[%s] deleted", name)
@@ -1045,6 +1097,11 @@ def log_uncaught_in_thread(args: "threading.ExceptHookArgs") -> None:
 
 
 def main() -> int:
+    """
+    The command line: runnerd.py build|run|status|destroy --config <host>.json.
+
+    :return: the command's exit code.
+    """
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("command", choices=["build", "run", "status", "destroy"])
     parser.add_argument("--config", required=True, help="the host's JSON settings")

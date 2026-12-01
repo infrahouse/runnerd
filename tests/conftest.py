@@ -1,12 +1,35 @@
-"""A stand-in for the multipass executable, shared by the tests of runnerd.Multipass."""
+"""Shared by the tests: host configs, and a stand-in for the multipass executable."""
 
 import json
 import subprocess
-from typing import Dict, List, Optional, Tuple
+from typing import Callable, Dict, List, Optional, Tuple
 
 import pytest
 
 import runnerd
+
+# The settings every test config starts from: two slots, mac-1 and mac-2.
+BASE_SETTINGS = {"org": "example", "host": "mac", "multipass": "multipass", "slots": 2, "labels": ["ci"]}
+
+
+@pytest.fixture(name="config_path")
+def fixture_config_path(tmp_path) -> Callable[..., str]:
+    """
+    Writes host configs into tmp_path.
+
+    :return: a function that writes BASE_SETTINGS, updated with its keyword arguments (None removes a key), and
+        returns the file's path. Its token_file holds the token "secret".
+    """
+    token_file = tmp_path / "token"
+    token_file.write_text("secret\n", encoding="utf-8")
+
+    def write(**settings) -> str:
+        raw = {**BASE_SETTINGS, "token_file": str(token_file), **settings}
+        path = tmp_path / "host.json"
+        path.write_text(json.dumps({key: value for key, value in raw.items() if value is not None}), encoding="utf-8")
+        return str(path)
+
+    return write
 
 
 class FakeMultipassCLI:

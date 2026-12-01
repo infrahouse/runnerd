@@ -48,30 +48,24 @@ class FakeMultipass:
         self.states = list(states)
         self.recoveries = 0
 
-    def runner(self, name, jit_config):
+    def runner(self, _name, _jit_config):
         """The first session: it ends with exit code 255, as a dropped multipass exec does."""
         self.events.append("runner")
         return FakeProcess(["Listening for Jobs", "Running job: test"], 255)
 
-    def follow(self, name):
+    def follow(self, _name):
         """A later session, which ends when the runner does."""
         self.events.append("follow")
         return FakeProcess(["Job test completed with result: Succeeded"], 0)
 
-    def state(self, name):
+    def state(self, _name):
         """The next state in states; Running once they run out."""
-        answer = self.states.pop(0) if self.states else "Running"
-        if isinstance(answer, Exception):
-            raise answer
-        return answer
+        return next_answer(self.states, default="Running")
 
-    def runner_alive(self, name):
+    def runner_alive(self, _name):
         """The next answer in alive."""
         self.events.append("alive?")
-        answer = self.alive.pop(0)
-        if isinstance(answer, Exception):
-            raise answer
-        return answer
+        return next_answer(self.alive)
 
 
 class FakeGitHub:
@@ -81,20 +75,32 @@ class FakeGitHub:
         self.events = events
         self.busy_answers = list(busy)
 
-    def jit_config(self, name):
+    def jit_config(self, _name):
         """Runner 7's configuration."""
         return 7, "encoded-jit-config"
 
-    def busy(self, runner_id):
+    def busy(self, _runner_id):
         """The next answer in busy; the last one repeats."""
-        answer = self.busy_answers.pop(0) if len(self.busy_answers) > 1 else self.busy_answers[0]
-        if isinstance(answer, Exception):
-            raise answer
-        return answer
+        return next_answer(self.busy_answers if len(self.busy_answers) > 1 else list(self.busy_answers))
 
-    def delete(self, runner_id):
+    def delete(self, _runner_id):
         """Records the deregistration."""
         self.events.append("delete")
+
+
+def next_answer(answers: list, default: object = None) -> object:
+    """
+    A fake's next answer.
+
+    :param answers: the answers left, in order; the first is removed.
+    :param default: the answer once none are left.
+    :return: the answer.
+    :raises Exception: the answer, when it's an exception.
+    """
+    answer = answers.pop(0) if answers else default
+    if isinstance(answer, Exception):
+        raise answer
+    return answer
 
 
 def make_slot(multipass, github) -> Slot:
@@ -211,7 +217,8 @@ def test_runner_alive_when_exec_fails(cli):
         Multipass("multipass").runner_alive("mac-1")
 
 
-def test_sessions_run_the_script(cli, monkeypatch):
+@pytest.mark.usefixtures("cli")
+def test_sessions_run_the_script(monkeypatch):
     """runner() runs the script's run mode with the JIT configuration, follow() its follow mode, both as runner."""
     started = []
     monkeypatch.setattr(runnerd.subprocess, "Popen", lambda argv, **kwargs: started.append(argv) or FakeProcess([], 0))
@@ -223,7 +230,8 @@ def test_sessions_run_the_script(cli, monkeypatch):
     assert started == [prefix + ["run", "encoded-jit-config"], prefix + ["follow"]]
 
 
-def test_recovery_is_counted_before_sessions_end(cli):
+@pytest.mark.usefixtures("cli")
+def test_recovery_is_counted_before_sessions_end():
     """recover() counts itself, then ends the runners' sessions, so their slots know the runners are gone."""
     multipass = Multipass("multipass", recover_slots=["windows-1"])
     session = FakeProcess([], 0)

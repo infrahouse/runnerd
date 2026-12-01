@@ -1,6 +1,5 @@
 """Tests for Multipass.stop(): an instance a recovery left Unknown or Suspended must not block its slot forever."""
 
-import json
 import threading
 
 import pytest
@@ -8,13 +7,11 @@ import pytest
 from runnerd import Config, Multipass, MultipassError, Slot
 
 
-def test_reset_after_a_recovery_left_the_slot_unknown(cli, tmp_path):
+def test_reset_after_a_recovery_left_the_slot_unknown(cli, config_path):
     """reset() forces off a slot multipass reports Unknown, then restores and starts it, instead of failing forever."""
-    path = tmp_path / "windows.json"
-    raw = {"org": "o", "host": "windows", "multipass": "m", "slots": 1, "labels": ["ci"], "token_file": "/dev/null"}
-    path.write_text(json.dumps(raw), encoding="utf-8")
+    config = Config(config_path(host="windows", slots=1))
     cli.instances = {"windows-1": "Unknown"}
-    slot = Slot("windows-1", Config(str(path)), Multipass("m"), github=None, draining=threading.Event())
+    slot = Slot("windows-1", config, Multipass("m"), github=None, draining=threading.Event())
     slot.reset()
     assert [call[0] for call in cli.calls if call[0] != "list"] == ["stop", "restore", "start", "exec"]
     assert cli.commands("stop") == [["stop", "--force", "windows-1"]]

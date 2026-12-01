@@ -1,33 +1,13 @@
 """Tests for the host's settings: Config, and the sizes dynamic_memory takes."""
 
-import json
-from pathlib import Path
-
 import pytest
 
 from runnerd import Config, megabytes, parse_dynamic_memory
 
-MINIMAL = {
-    "org": "example",
-    "host": "mac",
-    "multipass": "/usr/local/bin/multipass",
-    "slots": 2,
-    "labels": ["ci"],
-    "token_file": "/dev/null",
-}
 
-
-def write_config(tmp_path: Path, **settings) -> str:
-    """Writes MINIMAL, updated with settings (a None value removes the key), and returns the file's path."""
-    raw = {**MINIMAL, **settings}
-    path = tmp_path / "host.json"
-    path.write_text(json.dumps({key: value for key, value in raw.items() if value is not None}), encoding="utf-8")
-    return str(path)
-
-
-def test_config_defaults(tmp_path):
+def test_config_defaults(config_path, tmp_path):
     """Keys left out get the defaults the README lists."""
-    config = Config(write_config(tmp_path))
+    config = Config(config_path())
     assert (config.cpus, config.memory, config.disk, config.image) == (4, "16G", "60G", "noble")
     assert config.runner_group_id == 1
     assert config.require_ac_power is False
@@ -47,17 +27,17 @@ def test_config_defaults(tmp_path):
         ({"reset": "rebuild"}, "reset is snapshot or relaunch"),
     ],
 )
-def test_config_rejects(tmp_path, settings, message):
+def test_config_rejects(config_path, settings, message):
     """Settings runnerd can't work with are refused when the config loads."""
     with pytest.raises(ValueError, match=message):
-        Config(write_config(tmp_path, **settings))
+        Config(config_path(**settings))
 
 
-def test_token_from_file(tmp_path):
+def test_token_from_file(config_path, tmp_path):
     """The token is read from the file, without surrounding whitespace."""
-    token_file = tmp_path / "token"
+    token_file = tmp_path / "padded-token"
     token_file.write_text("  secret\n", encoding="utf-8")
-    assert Config(write_config(tmp_path, token_file=str(token_file))).token() == "secret"
+    assert Config(config_path(token_file=str(token_file))).token() == "secret"
 
 
 @pytest.mark.parametrize("size, expected", [("512M", 512), ("4G", 4096), ("4gb", 4096), (" 2 G ", 2048)])

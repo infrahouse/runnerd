@@ -1,6 +1,5 @@
 """Tests for the host directory that holds the runner's script: made only when a runner needs it, and removed."""
 
-import json
 import os
 import sys
 import threading
@@ -19,6 +18,9 @@ class FakeSession:
     def poll(self):
         """Still running."""
         return None
+
+    def terminate(self):
+        """Nothing to end."""
 
 
 @pytest.fixture(name="made_dirs")
@@ -66,13 +68,11 @@ def test_runner_makes_the_script_once_and_close_removes_it(cli, made_dirs, monke
     multipass.close()
 
 
-def test_status_leaves_no_directory(cli, made_dirs, monkeypatch, tmp_path, capsys):
+def test_status_leaves_no_directory(cli, made_dirs, monkeypatch, config_path, capsys):
     """runnerd status, start to finish, makes no directory."""
-    config = tmp_path / "mac.json"
-    raw = {"org": "o", "host": "mac", "multipass": "m", "slots": 1, "labels": ["ci"], "token_file": "/dev/null"}
-    config.write_text(json.dumps(raw), encoding="utf-8")
+    config = config_path(slots=1)
     cli.instances = {"mac-1": "Stopped"}
-    monkeypatch.setattr(sys, "argv", ["runnerd.py", "status", "--config", str(config)])
+    monkeypatch.setattr(sys, "argv", ["runnerd.py", "status", "--config", config])
     monkeypatch.setattr(sys, "excepthook", sys.excepthook)
     monkeypatch.setattr(threading, "excepthook", threading.excepthook)
     assert main() == 0

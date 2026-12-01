@@ -45,25 +45,17 @@ def test_delete_when_multipass_fails(cli):
     assert not cli.commands("delete")
 
 
-def write_config(tmp_path) -> Config:
-    """A config for two slots, mac-1 and mac-2."""
-    path = tmp_path / "mac.json"
-    raw = {"org": "o", "host": "mac", "multipass": "multipass", "slots": 2, "labels": ["ci"], "token_file": "/dev/null"}
-    path.write_text(json.dumps(raw), encoding="utf-8")
-    return Config(str(path))
-
-
-def test_status(cli, tmp_path, capsys):
+def test_status(cli, config_path, capsys):
     """status prints every slot's state, and absent for a slot that doesn't exist, from one multipass list."""
     cli.instances = {"mac-1": "Running", "other": "Stopped"}
-    assert status(write_config(tmp_path), Multipass("multipass")) == 0
+    assert status(Config(config_path()), Multipass("multipass")) == 0
     assert capsys.readouterr().out.split() == ["mac-1", "Running", "mac-2", "absent"]
     assert len(cli.commands("list")) == 1
 
 
-def test_status_when_multipass_fails(cli, tmp_path, capsys):
+def test_status_when_multipass_fails(cli, config_path, capsys):
     """When multipass can't list the instances, status fails instead of reporting every slot absent."""
     cli.failures["list"] = (2, "list failed")
     with pytest.raises(MultipassError):
-        status(write_config(tmp_path), Multipass("multipass"))
+        status(Config(config_path()), Multipass("multipass"))
     assert "absent" not in capsys.readouterr().out

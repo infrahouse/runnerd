@@ -5,3 +5,12 @@ recursive=yes
 
 [FORMAT]
 max-line-length=120
+# runnerd is one file on purpose: a host gets it by copying it, and runs it with the system's Python.
+max-module-lines=1500
+
+[DESIGN]
+# Multipass keeps its recovery and session state next to its path; Slot takes its config, Multipass, GitHub and
+# the draining event, besides its name.
+max-attributes=12
+max-args=6
+max-positional-arguments=6

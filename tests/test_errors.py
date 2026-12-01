@@ -1,12 +1,10 @@
 """Tests for the errors runnerd retries (MultipassError, GitHubError) and for what happens to the rest."""
 
 import io
-import json
 import logging
 import subprocess
 import threading
 import urllib.error
-from pathlib import Path
 
 import pytest
 
@@ -14,42 +12,31 @@ import runnerd
 from runnerd import Config, GitHub, GitHubError, Multipass, MultipassError, build, log_uncaught_in_thread
 
 
-def make_config(tmp_path: Path, **settings) -> Config:
-    """A Config for two slots on a host named "mac", with settings added."""
-    raw = {
-        "org": "example",
-        "host": "mac",
-        "multipass": "/usr/local/bin/multipass",
-        "slots": 2,
-        "labels": ["ci"],
-        **settings,
-    }
-    if "token_command" not in raw and "token_file" not in raw:
-        token_file = tmp_path / "token"
-        token_file.write_text("secret\n", encoding="utf-8")
-        raw["token_file"] = str(token_file)
-    path = tmp_path / "host.json"
-    path.write_text(json.dumps(raw), encoding="utf-8")
-    return Config(str(path))
+@pytest.fixture(name="make_config")
+def fixture_make_config(config_path):
+    """
+    :return: a function that makes a Config from config_path's settings and its keyword arguments.
+    """
+    return lambda **settings: Config(config_path(**settings))
 
 
 @pytest.mark.parametrize("command", [["false"], ["/nonexistent/token-command"]])
-def test_token_command_failure_is_github_error(tmp_path, command):
+def test_token_command_failure_is_github_error(make_config, command):
     """A token command that fails or doesn't exist is a GitHubError, which the slot retries."""
     with pytest.raises(GitHubError, match="could not read the GitHub token"):
-        make_config(tmp_path, token_command=command).token()
+        make_config(token_command=command, token_file=None).token()
 
 
-def test_missing_token_file_is_github_error(tmp_path):
+def test_missing_token_file_is_github_error(make_config, tmp_path):
     """A token file that can't be read is a GitHubError."""
     with pytest.raises(GitHubError, match="could not read the GitHub token"):
-        make_config(tmp_path, token_file=str(tmp_path / "absent")).token()
+        make_config(token_file=str(tmp_path / "absent")).token()
 
 
-def test_empty_token_is_github_error(tmp_path):
+def test_empty_token_is_github_error(make_config):
     """An empty token is a GitHubError, not a request GitHub rejects."""
     with pytest.raises(GitHubError, match="empty"):
-        make_config(tmp_path, token_command=["printf", "  \\n"]).token()
+        make_config(token_command=["printf", "  \\n"], token_file=None).token()
 
 
 class FakeResponse(io.BytesIO):
@@ -58,20 +45,20 @@ class FakeResponse(io.BytesIO):
     status = 200
 
 
-def test_busy_reads_the_runner(tmp_path, monkeypatch):
+def test_busy_reads_the_runner(make_config, monkeypatch):
     """busy() is the runner's busy flag."""
     monkeypatch.setattr(runnerd.urllib.request, "urlopen", lambda request, timeout: FakeResponse(b'{"busy": true}'))
-    assert GitHub(make_config(tmp_path)).busy(7) is True
+    assert GitHub(make_config()).busy(7) is True
 
 
-def test_busy_is_none_for_a_runner_github_removed(tmp_path, monkeypatch):
+def test_busy_is_none_for_a_runner_github_removed(make_config, monkeypatch):
     """A 404 means the runner is no longer registered: busy() is None."""
 
     def not_found(request, timeout):
         raise urllib.error.HTTPError(request.full_url, 404, "Not Found", {}, io.BytesIO(b""))
 
     monkeypatch.setattr(runnerd.urllib.request, "urlopen", not_found)
-    assert GitHub(make_config(tmp_path)).busy(7) is None
+    assert GitHub(make_config()).busy(7) is None
 
 
 @pytest.mark.parametrize(
@@ -82,7 +69,7 @@ def test_busy_is_none_for_a_runner_github_removed(tmp_path, monkeypatch):
         (ConnectionResetError("reset by peer"), "reset by peer"),
     ],
 )
-def test_network_failure_is_github_error(tmp_path, monkeypatch, failure, message):
+def test_network_failure_is_github_error(make_config, monkeypatch, failure, message):
     """No network, a timeout or a dropped connection is a GitHubError, which the slot retries."""
 
     def fail(request, timeout):
@@ -90,10 +77,10 @@ def test_network_failure_is_github_error(tmp_path, monkeypatch, failure, message
 
     monkeypatch.setattr(runnerd.urllib.request, "urlopen", fail)
     with pytest.raises(GitHubError, match=message):
-        GitHub(make_config(tmp_path)).busy(7)
+        GitHub(make_config()).busy(7)
 
 
-def test_server_error_is_github_error(tmp_path, monkeypatch):
+def test_server_error_is_github_error(make_config, monkeypatch):
     """An HTTP error other than 404 is a GitHubError with GitHub's answer in it."""
 
     def busy_runner(request, timeout):
@@ -101,14 +88,14 @@ def test_server_error_is_github_error(tmp_path, monkeypatch):
 
     monkeypatch.setattr(runnerd.urllib.request, "urlopen", busy_runner)
     with pytest.raises(GitHubError, match="422 runner is busy"):
-        GitHub(make_config(tmp_path)).delete(7)
+        GitHub(make_config()).delete(7)
 
 
-def test_body_that_is_not_json_is_github_error(tmp_path, monkeypatch):
+def test_body_that_is_not_json_is_github_error(make_config, monkeypatch):
     """A 200 whose body isn't JSON is a GitHubError, not a crash."""
     monkeypatch.setattr(runnerd.urllib.request, "urlopen", lambda request, timeout: FakeResponse(b"<html>"))
     with pytest.raises(GitHubError):
-        GitHub(make_config(tmp_path)).busy(7)
+        GitHub(make_config()).busy(7)
 
 
 def test_multipass_that_exits_non_zero_is_multipass_error():
@@ -147,38 +134,38 @@ class FakeBuildMultipass:
     def __init__(self, launch_failures: dict):
         self.launch_failures = launch_failures
 
-    def state(self, name):
+    def state(self, _name):
         """No slot exists yet."""
         return None
 
-    def launch(self, name, config):
+    def launch(self, name, _config):
         """Raises the exception launch_failures gives the slot, if any."""
         if name in self.launch_failures:
             raise self.launch_failures[name]
 
-    def stop(self, name):
+    def stop(self, _name):
         """Nothing to stop."""
 
-    def snapshot(self, name):
+    def snapshot(self, _name):
         """Nothing to snapshot."""
 
 
-def test_build_succeeds(tmp_path):
+def test_build_succeeds(make_config):
     """build() returns 0 when every slot builds."""
-    assert build(make_config(tmp_path), FakeBuildMultipass({}), force=False) == 0
+    assert build(make_config(), FakeBuildMultipass({}), force=False) == 0
 
 
-def test_build_fails_when_a_slot_fails(tmp_path):
+def test_build_fails_when_a_slot_fails(make_config):
     """A slot whose launch fails makes build() return 1."""
     failures = {"mac-2": MultipassError("cloud-init failed")}
-    assert build(make_config(tmp_path), FakeBuildMultipass(failures), force=False) == 1
+    assert build(make_config(), FakeBuildMultipass(failures), force=False) == 1
 
 
-def test_build_fails_when_a_slot_crashes(tmp_path, monkeypatch):
+def test_build_fails_when_a_slot_crashes(make_config, monkeypatch):
     """A slot whose thread ends on an unexpected error counts as failed: build() doesn't return 0."""
     monkeypatch.setattr(threading, "excepthook", lambda args: None)
     failures = {"mac-1": KeyError("state")}
-    assert build(make_config(tmp_path), FakeBuildMultipass(failures), force=False) == 1
+    assert build(make_config(), FakeBuildMultipass(failures), force=False) == 1
 
 
 def test_uncaught_thread_exception_is_logged(caplog):
