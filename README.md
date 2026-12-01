@@ -388,7 +388,7 @@ folders.
        if ($LASTEXITCODE -ne 0) { throw "schtasks /End exited $LASTEXITCODE" }
        $config = Get-Content -Raw -LiteralPath C:\runnerd\windows.json | ConvertFrom-Json
        $slots = 1..$config.slots | ForEach-Object { "$($config.host)-$_" }
-       Stop-VM -Name $slots -TurnOff -Force
+       Get-VM -Name $slots | Where-Object State -ne 'Off' | Stop-VM -TurnOff -Force
        Get-VM -Name $slots | Select-Object Name, State
    }
    ```
