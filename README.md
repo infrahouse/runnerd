@@ -228,52 +228,87 @@ with the same commands.
    releases. A later release works too, as long as it still has the `hyperv` driver: change the version and the
    SHA-256 above, and check that `set local.driver=hyperv` still succeeds.
 
-   The commands below assume winget put Python in `C:\Program Files\Python313` and Git in `C:\Program Files\Git`;
-   set `$python` and `$git` to wherever yours are.
+   The commands below don't assume where Python and Git are: each block that runs them reads it from the registry,
+   where their installers record an install for all users (`--scope machine`). Python's `python.exe` is the value
+   `ExecutablePath` of `HKLM:\SOFTWARE\Python\PythonCore\3.13\InstallPath`, and Git's `git.exe` is in the `cmd`
+   folder of the value `InstallPath` of `HKLM:\SOFTWARE\GitForWindows`. If a key or its value is missing, or the file
+   isn't there, the block stops before it runs anything, and says what is missing. Once runnerd's scheduled task
+   exists (step 6), the blocks that run runnerd's Python take its path from the task instead.
 2. Clone this repository to `C:\runnerd` (a clone, so that it can be upgraded: see Upgrading), and set `org` in
    `windows.json`:
 
    ```powershell
-   $git = 'C:\Program Files\Git\cmd\git.exe'
-   & $git clone https://github.com/infrahouse/runnerd.git C:\runnerd
+   & {
+       $ErrorActionPreference = 'Stop'
+       $key = 'HKLM:\SOFTWARE\GitForWindows'
+       $dir = (Get-ItemProperty -ErrorAction Ignore -LiteralPath $key).InstallPath
+       $git = "$dir\cmd\git.exe"
+       if (-not $dir -or -not (Test-Path -LiteralPath $git -PathType Leaf)) {
+           throw "No git.exe in ${key} ('$dir'): install Git with --scope machine (setup step 1)"
+       }
+       & $git clone https://github.com/infrahouse/runnerd.git C:\runnerd
+   }
    ```
 
 3. Store the token (above).
 4. Build the slots:
 
    ```powershell
-   $python = 'C:\Program Files\Python313\python.exe'
-   & $python C:\runnerd\runnerd.py build --config C:\runnerd\windows.json
+   & {
+       $ErrorActionPreference = 'Stop'
+       $key = 'HKLM:\SOFTWARE\Python\PythonCore\3.13\InstallPath'
+       $python = (Get-ItemProperty -ErrorAction Ignore -LiteralPath $key).ExecutablePath
+       if (-not $python -or -not (Test-Path -LiteralPath $python -PathType Leaf)) {
+           throw "No python.exe in ${key} ('$python'): install Python 3.13 with --scope machine (setup step 1)"
+       }
+       & $python C:\runnerd\runnerd.py build --config C:\runnerd\windows.json
+   }
    ```
 
 5. Try it in the foreground, then stop it with Ctrl-C:
 
    ```powershell
-   & $python C:\runnerd\runnerd.py run --config C:\runnerd\windows.json
+   & {
+       $ErrorActionPreference = 'Stop'
+       $key = 'HKLM:\SOFTWARE\Python\PythonCore\3.13\InstallPath'
+       $python = (Get-ItemProperty -ErrorAction Ignore -LiteralPath $key).ExecutablePath
+       if (-not $python -or -not (Test-Path -LiteralPath $python -PathType Leaf)) {
+           throw "No python.exe in ${key} ('$python'): install Python 3.13 with --scope machine (setup step 1)"
+       }
+       & $python C:\runnerd\runnerd.py run --config C:\runnerd\windows.json
+   }
    ```
 
 6. Run it at boot, as you: Multipass instances belong to the user that created them. In an elevated PowerShell (it
    asks for your password):
 
    ```powershell
-   $python = 'C:\Program Files\Python313\python.exe'
-   $user = "$env:USERDOMAIN\$env:USERNAME"
-   $task = New-Object Xml.XmlDocument
-   $task.Load('C:\runnerd\runnerd-task.xml')
-   $ns = New-Object Xml.XmlNamespaceManager $task.NameTable
-   $ns.AddNamespace('t', $task.DocumentElement.NamespaceURI)
-   # As the elements' text, so that XML escapes them: a path such as C:\R&D\python.exe is fine.
-   $task.SelectSingleNode('/t:Task/t:Principals/t:Principal/t:UserId', $ns).InnerText = $user
-   $task.SelectSingleNode('/t:Task/t:Actions/t:Exec/t:Command', $ns).InnerText = $python
-   # Save writes the encoding the declaration names: UTF-16, as in Task Scheduler's own exports.
-   $task.FirstChild.Encoding = 'UTF-16'
-   $task.Save("$env:TEMP\runnerd-task.xml")
-   & 'C:\Windows\System32\schtasks.exe' /Create /F /TN runnerd /XML "$env:TEMP\runnerd-task.xml" /RU $user /RP *
-   & 'C:\Windows\System32\schtasks.exe' /Run /TN runnerd
+   & {
+       $ErrorActionPreference = 'Stop'
+       $key = 'HKLM:\SOFTWARE\Python\PythonCore\3.13\InstallPath'
+       $python = (Get-ItemProperty -ErrorAction Ignore -LiteralPath $key).ExecutablePath
+       if (-not $python -or -not (Test-Path -LiteralPath $python -PathType Leaf)) {
+           throw "No python.exe in ${key} ('$python'): install Python 3.13 with --scope machine (setup step 1)"
+       }
+       $user = "$env:USERDOMAIN\$env:USERNAME"
+       $task = New-Object Xml.XmlDocument
+       $task.Load('C:\runnerd\runnerd-task.xml')
+       $ns = New-Object Xml.XmlNamespaceManager $task.NameTable
+       $ns.AddNamespace('t', $task.DocumentElement.NamespaceURI)
+       # As the elements' text, so that XML escapes them: a path such as C:\R&D\python.exe is fine.
+       $task.SelectSingleNode('/t:Task/t:Principals/t:Principal/t:UserId', $ns).InnerText = $user
+       $task.SelectSingleNode('/t:Task/t:Actions/t:Exec/t:Command', $ns).InnerText = $python
+       # Save writes the encoding the declaration names: UTF-16, as in Task Scheduler's own exports.
+       $task.FirstChild.Encoding = 'UTF-16'
+       $task.Save("$env:TEMP\runnerd-task.xml")
+       & 'C:\Windows\System32\schtasks.exe' /Create /F /TN runnerd /XML "$env:TEMP\runnerd-task.xml" /RU $user /RP *
+       & 'C:\Windows\System32\schtasks.exe' /Run /TN runnerd
+   }
    ```
 
    The task starts a minute after boot, without a logon, and restarts runnerd if it fails. Its log is
-   `C:\runnerd\runnerd.log`.
+   `C:\runnerd\runnerd.log`. It runs the `python.exe` the block read from the registry: the task's command is that
+   file's full path, and the Windows blocks in Upgrading that run runnerd's Python read it from there.
 
 7. Keep the box from sleeping on AC, and keep Windows Update from restarting it whenever it likes:
 
@@ -348,10 +383,18 @@ folders.
    ```
 
    ```powershell
-   $git = 'C:\Program Files\Git\cmd\git.exe'
-   & $git -C C:\runnerd fetch
-   & $git -C C:\runnerd log --oneline HEAD..origin/main
-   & $git -C C:\runnerd diff --stat HEAD origin/main
+   & {
+       $ErrorActionPreference = 'Stop'
+       $key = 'HKLM:\SOFTWARE\GitForWindows'
+       $dir = (Get-ItemProperty -ErrorAction Ignore -LiteralPath $key).InstallPath
+       $git = "$dir\cmd\git.exe"
+       if (-not $dir -or -not (Test-Path -LiteralPath $git -PathType Leaf)) {
+           throw "No git.exe in ${key} ('$dir'): install Git with --scope machine (setup step 1)"
+       }
+       & $git -C C:\runnerd fetch
+       & $git -C C:\runnerd log --oneline HEAD..origin/main
+       & $git -C C:\runnerd diff --stat HEAD origin/main
+   }
    ```
 
    The files that change say what else the upgrade takes:
@@ -408,8 +451,16 @@ folders.
    ```
 
    ```powershell
-   $git = 'C:\Program Files\Git\cmd\git.exe'
-   & $git -C C:\runnerd pull --ff-only
+   & {
+       $ErrorActionPreference = 'Stop'
+       $key = 'HKLM:\SOFTWARE\GitForWindows'
+       $dir = (Get-ItemProperty -ErrorAction Ignore -LiteralPath $key).InstallPath
+       $git = "$dir\cmd\git.exe"
+       if (-not $dir -or -not (Test-Path -LiteralPath $git -PathType Leaf)) {
+           throw "No git.exe in ${key} ('$dir'): install Git with --scope machine (setup step 1)"
+       }
+       & $git -C C:\runnerd pull --ff-only
+   }
    ```
 
    If git refuses because your changes to the config "would be overwritten by merge", it has changed nothing. Set
@@ -422,24 +473,37 @@ folders.
    ```
 
    ```powershell
-   & $git -C C:\runnerd stash
-   & $git -C C:\runnerd pull --ff-only
-   & $git -C C:\runnerd stash pop
+   & {
+       $ErrorActionPreference = 'Stop'
+       $key = 'HKLM:\SOFTWARE\GitForWindows'
+       $dir = (Get-ItemProperty -ErrorAction Ignore -LiteralPath $key).InstallPath
+       $git = "$dir\cmd\git.exe"
+       if (-not $dir -or -not (Test-Path -LiteralPath $git -PathType Leaf)) {
+           throw "No git.exe in ${key} ('$dir'): install Git with --scope machine (setup step 1)"
+       }
+       & $git -C C:\runnerd stash
+       & $git -C C:\runnerd pull --ff-only
+       & $git -C C:\runnerd stash pop
+   }
    ```
 
    If `stash pop` reports a conflict, the config has conflict markers in it, and runnerd can't read it: edit it to
    keep your settings and the new ones, then `git reset -q` and `git stash drop`. `git pull --autostash` is no
    shortcut here: when it conflicts, it leaves the markers in the config and exits 0 all the same.
 
-4. If `base.yaml` changed, rebuild the slots:
+4. If `base.yaml` changed, rebuild the slots. On Windows, the block reads the path of the Python that runs runnerd
+   from the scheduled task (setup step 6), and builds with it:
 
    ```bash
    /usr/bin/python3 "$HOME/runnerd/runnerd.py" build --force --config "$HOME/runnerd/mac.json"
    ```
 
    ```powershell
-   $python = 'C:\Program Files\Python313\python.exe'
-   & $python C:\runnerd\runnerd.py build --force --config C:\runnerd\windows.json
+   & {
+       $ErrorActionPreference = 'Stop'
+       $python = (Get-ScheduledTask -TaskName runnerd).Actions[0].Execute
+       & $python C:\runnerd\runnerd.py build --force --config C:\runnerd\windows.json
+   }
    ```
 
    On Windows, `run` brings back a multipassd that stopped answering, at start and while it serves (see What runnerd
