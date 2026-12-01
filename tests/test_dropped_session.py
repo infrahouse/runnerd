@@ -364,14 +364,14 @@ def run_script(tmp_path, *args: str, env: Optional[dict] = None) -> subprocess.C
 @pytest.fixture(name="stand_in_runner")
 def fixture_stand_in_runner(tmp_path) -> Iterator[subprocess.Popen]:
     """
-    A process running tmp_path/actions-runner/run.sh, as the runner's does, until the test ends.
+    A process running tmp_path/actions-runner/run.sh as the script's run mode starts the runner, until the test ends.
 
     :return: the process.
     """
     (tmp_path / "actions-runner").mkdir()
     run_sh = tmp_path / "actions-runner" / "run.sh"
     run_sh.write_text("sleep 30\n", encoding="utf-8")
-    process = subprocess.Popen(["bash", str(run_sh), "--jitconfig", "x"])  # pylint: disable=consider-using-with
+    process = subprocess.Popen(["/bin/bash", str(run_sh), "--jitconfig", "x"])  # pylint: disable=consider-using-with
     yield process
     process.kill()
     process.wait()
@@ -399,6 +399,35 @@ def test_script_alive_needs_no_record(tmp_path, stand_in_runner):
     stand_in_runner.kill()
     stand_in_runner.wait()
     assert run_script(tmp_path, "alive").stdout == "gone\n"
+
+
+@pytest.mark.parametrize(
+    "decoy",
+    [
+        ["tail", "-f", "{run_sh}"],
+        ["/bin/bash", "{run_sh}", "--version"],
+        ["bash", "{run_sh}", "--jitconfig", "x"],
+        ["/bin/sh", "-c", "sleep 30", "/bin/bash", "{run_sh}", "--jitconfig", "x"],
+    ],
+)
+def test_script_alive_ignores_other_processes_that_name_run_sh(tmp_path, stand_in_runner, decoy):
+    """
+    Only the runner's own invocation counts: a process that names run.sh and outlives the runner (tail -f run.sh, a
+    run.sh without a JIT configuration, or one whose command line holds the invocation further along) doesn't keep
+    the runner alive, nor follow waiting.
+    """
+    run_sh = str(tmp_path / "actions-runner" / "run.sh")
+    with subprocess.Popen([part.format(run_sh=run_sh) for part in decoy]) as other:
+        try:
+            assert run_script(tmp_path, "alive").stdout == "alive\n"
+            stand_in_runner.kill()
+            stand_in_runner.wait()
+            assert other.poll() is None
+            assert run_script(tmp_path, "alive").stdout == "gone\n"
+            follow = run_script(tmp_path, "follow")
+            assert (follow.returncode, follow.stdout) == (0, "")
+        finally:
+            other.kill()
 
 
 def test_script_alive_when_pgrep_fails(tmp_path, stand_in_runner):

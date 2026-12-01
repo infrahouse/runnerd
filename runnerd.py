@@ -54,12 +54,15 @@ RUNNER_SCRIPT_PATH = "/tmp/runner.sh"
 #                    tell.
 #   follow           follows the file again until the runner exits: for when the session that ran it dropped.
 # alive and follow find the runner by its command line, not by a record of its process ID: the session could drop
-# before such a record is written, and a job (the runner user has sudo) could remove it. The slot is restored before
-# every job, so the only run.sh running in it is the runner's.
+# before such a record is written, and a job (the runner user has sudo) could remove it. They match the whole
+# invocation that run starts, from its start: a process that merely mentions run.sh (tail -f run.sh, say) isn't the
+# runner. The slot is restored before every job, so the only such process in it is the runner.
 RUNNER_SCRIPT = """#!/bin/bash
 set -u
 runner=/home/runner/actions-runner/run.sh
 log=/home/runner/runner.log
+# The runner's command line as pgrep -f reads it, its arguments joined by spaces: /bin/bash, run.sh, --jitconfig.
+invocation="^/bin/bash ${runner//./[.]} --jitconfig "
 case "${1:-}" in
     run)
         # There is no EC2 instance metadata service here. Without this, every AWS SDK client a job creates without
@@ -68,14 +71,14 @@ case "${1:-}" in
         # UTC, as on GitHub's and the organization's runners. A slot built before base.yaml set the time zone has
         # the host's.
         export TZ=UTC
-        "$runner" --jitconfig "$2" > "$log" 2>&1 < /dev/null &
+        /bin/bash "$runner" --jitconfig "$2" > "$log" 2>&1 < /dev/null &
         pid=$!
         tail -n +1 -F --pid="$pid" "$log" 2> /dev/null
         wait "$pid"
         ;;
     alive)
         # pgrep exits 0 when a process matches and 1 when none does; anything else is pgrep failing, not an answer.
-        pgrep -f -- "$runner" > /dev/null
+        pgrep -f -- "$invocation" > /dev/null
         found=$?
         case $found in
             0) echo alive ;;
@@ -85,7 +88,7 @@ case "${1:-}" in
         ;;
     follow)
         # No runner to follow: the session ends at once, and the slot asks alive again.
-        pid=$(pgrep -o -f -- "$runner") || exit 0
+        pid=$(pgrep -o -f -- "$invocation") || exit 0
         tail -n 0 -F --pid="$pid" "$log" 2> /dev/null
         ;;
     *)
