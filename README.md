@@ -312,8 +312,9 @@ make lint
 make test
 ```
 
-The tests stand in for multipass and GitHub: none of them starts a VM or calls GitHub. `make` alone lists the
-targets.
+The tests stand in for multipass and GitHub: none of them starts a VM or calls GitHub. The ones in
+`tests/test_runner_script.py` run the slots' runner script, so they need a POSIX host (bash, `/bin/bash` and
+`pgrep`): on Windows they're skipped. `make` alone lists the targets.
 
 ## Files
 

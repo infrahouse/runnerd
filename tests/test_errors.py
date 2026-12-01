@@ -3,6 +3,7 @@
 import io
 import logging
 import subprocess
+import sys
 import threading
 import urllib.error
 
@@ -116,7 +117,7 @@ def test_body_that_is_not_json_is_github_error(make_config, monkeypatch):
 def test_multipass_that_exits_non_zero_is_multipass_error():
     """A multipass command that fails is a MultipassError (with check, the default)."""
     with pytest.raises(MultipassError, match="exited 1"):
-        Multipass("/usr/bin/false").run("list")
+        Multipass(sys.executable).run("-c", "raise SystemExit(1)")
 
 
 def test_multipass_that_is_missing_is_multipass_error():
@@ -128,7 +129,7 @@ def test_multipass_that_is_missing_is_multipass_error():
 def test_multipass_that_hangs_is_multipass_error():
     """A multipass command that outlives its timeout is killed, and is a MultipassError."""
     with pytest.raises(MultipassError, match="took over"):
-        Multipass("/bin/sleep").run("5", timeout=0.2)
+        Multipass(sys.executable).run("-c", "import time; time.sleep(5)", timeout=0.2)
 
 
 def test_recovery_without_powershell_is_logged(caplog, monkeypatch):
