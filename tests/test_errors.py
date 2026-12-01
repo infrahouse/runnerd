@@ -10,7 +10,7 @@ import urllib.error
 import pytest
 
 import runnerd
-from runnerd import Config, GitHub, GitHubError, Multipass, MultipassError, build, log_uncaught_in_thread
+from runnerd import Config, GitHub, GitHubError, Multipass, MultipassError, UncaughtErrors, build
 
 
 @pytest.fixture(name="make_config")
@@ -192,7 +192,7 @@ def test_uncaught_thread_exception_is_logged(caplog):
 
     thread = threading.Thread(target=fail, name="mac-1")
     with caplog.at_level(logging.CRITICAL, logger="runnerd"):
-        previous, threading.excepthook = threading.excepthook, log_uncaught_in_thread
+        previous, threading.excepthook = threading.excepthook, UncaughtErrors.log_in_thread
         try:
             thread.start()
             thread.join()

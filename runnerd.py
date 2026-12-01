@@ -380,7 +380,7 @@ class Multipass:
         LOG.warning("multipass is not answering: restarting multipassd with the slots' VMs turned off")
         # Three steps, so that a step that hangs or fails can't lose what the ones before it did: in particular, the
         # VMs confirmed off still count, and the sessions still end, when the service doesn't start.
-        ended = powershell("Get-Process -Name multipassd -ErrorAction SilentlyContinue | Stop-Process -Force", 60)
+        ended = self.powershell("Get-Process -Name multipassd -ErrorAction SilentlyContinue | Stop-Process -Force", 60)
         if ended.returncode != 0:
             # Turning the VMs off still helps: carry on.
             LOG.error("ending multipassd failed (exit %s): %s", ended.returncode, ended.stderr.strip())
@@ -405,7 +405,7 @@ class Multipass:
                     session.kill()
         if unconfirmed:
             LOG.warning("%s not confirmed off: their slots ask their runners as usual", ", ".join(unconfirmed))
-        started = powershell("Start-Service -Name Multipass", 120)
+        started = self.powershell("Start-Service -Name Multipass", 120)
         if started.returncode != 0:
             # The next timeouts bring the next recovery, RECOVER_INTERVAL_SECONDS from now.
             LOG.error("restarting multipassd failed (exit %s): %s", started.returncode, started.stderr.strip())
@@ -431,6 +431,34 @@ class Multipass:
             time.sleep(10)
         LOG.error("multipassd still doesn't answer after the restart")
 
+    @staticmethod
+    def powershell(script: str, timeout: int) -> subprocess.CompletedProcess:
+        """
+        Windows: runs a PowerShell script.
+
+        :param script: the script.
+        :param timeout: seconds until it's killed.
+        :return: the finished script, its output decoded. One that timed out or couldn't start has exit code None, the
+            output it gave until then, and what happened as its standard error.
+        """
+        argv = [POWERSHELL, "-NoProfile", "-NonInteractive", "-Command", script]
+        try:
+            return subprocess.run(
+                argv,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                errors="replace",
+                timeout=timeout,
+                check=False,
+            )
+        except subprocess.TimeoutExpired as error:
+            # The output until then: bytes on POSIX even in text mode, str on Windows.
+            output = error.stdout.decode(errors="replace") if isinstance(error.stdout, bytes) else error.stdout or ""
+            return subprocess.CompletedProcess(argv, None, output, f"took over {timeout} s")
+        except OSError as error:
+            return subprocess.CompletedProcess(argv, None, "", f"could not run PowerShell: {error}")
+
     def _turn_off(self, name: str) -> bool:
         """
         Windows: turns the slot's VM off in Hyper-V, if it isn't off already.
@@ -447,7 +475,7 @@ class Multipass:
             f"if ((Get-VM -Name '{name}').State -ne 'Off') {{ Stop-VM -Name '{name}' -TurnOff -Force }}; "
             f"if ((Get-VM -Name '{name}').State -eq 'Off') {{ 'off' }} else {{ throw '{name} is not off' }}"
         )
-        result = powershell(script, 120)
+        result = self.powershell(script, 120)
         if "off" in result.stdout.split():
             return True
         LOG.warning("[%s] turning its VM off failed (exit %s): %s", name, result.returncode, result.stderr.strip())
@@ -737,34 +765,6 @@ class Multipass:
             running = [other for other in self.sessions.get(name, []) if other.poll() is None]
             self.sessions[name] = running + [session]
         return session
-
-
-def powershell(script: str, timeout: int) -> subprocess.CompletedProcess:
-    """
-    Windows: runs a PowerShell script.
-
-    :param script: the script.
-    :param timeout: seconds until it's killed.
-    :return: the finished script, its output decoded. One that timed out or couldn't start has exit code None, the
-        output it gave until then, and what happened as its standard error.
-    """
-    argv = [POWERSHELL, "-NoProfile", "-NonInteractive", "-Command", script]
-    try:
-        return subprocess.run(
-            argv,
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            text=True,
-            errors="replace",
-            timeout=timeout,
-            check=False,
-        )
-    except subprocess.TimeoutExpired as error:
-        # The output until then: bytes on POSIX even in text mode, str on Windows.
-        output = error.stdout.decode(errors="replace") if isinstance(error.stdout, bytes) else error.stdout or ""
-        return subprocess.CompletedProcess(argv, None, output, f"took over {timeout} s")
-    except OSError as error:
-        return subprocess.CompletedProcess(argv, None, "", f"could not run PowerShell: {error}")
 
 
 def on_ac_power() -> bool:
@@ -1159,8 +1159,8 @@ class Pool:
 
     def crashed(self) -> List[str]:
         """
-        :return: the slots whose thread has ended on an error the slot can't retry, which log_uncaught_in_thread
-            logged.
+        :return: the slots whose thread has ended on an error the slot can't retry, which
+            UncaughtErrors.log_in_thread() logged.
         """
         return [slot.slot for slot in self.slots if not slot.is_alive() and not slot.ended_cleanly]
 
@@ -1263,32 +1263,43 @@ def destroy(config: Config, multipass: Multipass) -> int:
     return 0
 
 
-def log_uncaught(
-    exc_type: Type[BaseException], exc_value: BaseException, exc_traceback: Optional[TracebackType]
-) -> None:
+class UncaughtErrors:
     """
-    sys.excepthook: logs an exception nothing caught, so that it reaches --log. runnerd then exits 1.
-
-    :param exc_type: the exception's class.
-    :param exc_value: the exception.
-    :param exc_traceback: its traceback.
+    Under the scheduled task there is no console: an exception nothing caught, in the main thread or another, must
+    reach the log, with its traceback.
     """
-    if issubclass(exc_type, KeyboardInterrupt):
-        sys.__excepthook__(exc_type, exc_value, exc_traceback)
-        return
-    LOG.critical("runnerd failed", exc_info=(exc_type, exc_value, exc_traceback))
 
+    @classmethod
+    def install(cls) -> None:
+        """Makes sys.excepthook and threading.excepthook log."""
+        sys.excepthook = cls.log
+        threading.excepthook = cls.log_in_thread
 
-def log_uncaught_in_thread(args: "threading.ExceptHookArgs") -> None:
-    """
-    threading.excepthook: logs an exception that ended a thread (a slot's, say), so that it reaches --log.
+    @staticmethod
+    def log(exc_type: Type[BaseException], exc_value: BaseException, exc_traceback: Optional[TracebackType]) -> None:
+        """
+        sys.excepthook: logs an exception nothing caught, so that it reaches --log. runnerd then exits 1.
 
-    :param args: the exception, its traceback, and the thread.
-    """
-    if args.exc_type is SystemExit:
-        return
-    name = args.thread.name if args.thread is not None else "a thread"
-    LOG.critical("%s failed", name, exc_info=(args.exc_type, args.exc_value, args.exc_traceback))
+        :param exc_type: the exception's class.
+        :param exc_value: the exception.
+        :param exc_traceback: its traceback.
+        """
+        if issubclass(exc_type, KeyboardInterrupt):
+            sys.__excepthook__(exc_type, exc_value, exc_traceback)
+            return
+        LOG.critical("runnerd failed", exc_info=(exc_type, exc_value, exc_traceback))
+
+    @staticmethod
+    def log_in_thread(args: "threading.ExceptHookArgs") -> None:
+        """
+        threading.excepthook: logs an exception that ended a thread (a slot's, say), so that it reaches --log.
+
+        :param args: the exception, its traceback, and the thread.
+        """
+        if args.exc_type is SystemExit:
+            return
+        name = args.thread.name if args.thread is not None else "a thread"
+        LOG.critical("%s failed", name, exc_info=(args.exc_type, args.exc_value, args.exc_traceback))
 
 
 def main() -> int:
@@ -1311,9 +1322,7 @@ def main() -> int:
         format="%(asctime)s %(levelname)s %(message)s",
         handlers=[handler],
     )
-    # Under the scheduled task there is no console: an uncaught exception's traceback must go to the log.
-    sys.excepthook = log_uncaught
-    threading.excepthook = log_uncaught_in_thread
+    UncaughtErrors.install()
     config = Config(args.config)
     multipass = Multipass(config.multipass)
     if args.command == "build":
