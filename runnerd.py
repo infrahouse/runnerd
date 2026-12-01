@@ -37,7 +37,7 @@ import urllib.error
 import urllib.request
 import uuid
 from types import FrameType, TracebackType
-from typing import Dict, Iterator, List, Optional, Tuple, Type
+from typing import Dict, Iterator, List, Optional, Set, Tuple, Type
 
 API_URL = "https://api.github.com"
 SNAPSHOT = "clean"
@@ -110,6 +110,12 @@ RETRY_SECONDS = 60
 RECOVER_AFTER_TIMEOUTS = 3
 # ... and not more often than this.
 RECOVER_INTERVAL_SECONDS = 600
+# After a recovery has started multipassd again: how long runnerd waits for it to answer, and how often it asks.
+RECOVER_WAIT_SECONDS = 300
+RECOVER_POLL_SECONDS = 10
+# Windows, at startup: how long multipassd gets to answer one multipass list before runnerd recovers it at once (see
+# Multipass.recover_if_not_answering).
+STARTUP_CHECK_SECONDS = 60
 POWERSHELL = r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe"
 
 LOG = logging.getLogger("runnerd")
@@ -217,6 +223,9 @@ class GitHub:
 
     def __init__(self, config: Config):
         self.config = config
+        # The names of the runners this run has asked GitHub to register (see jit_config()): LeftoverRunners leaves
+        # them alone.
+        self.registered: Set[str] = set()
 
     def _request(self, method: str, path: str, body: Optional[dict] = None) -> Tuple[int, Optional[dict]]:
         data = json.dumps(body).encode() if body is not None else None
@@ -246,6 +255,9 @@ class GitHub:
 
     def jit_config(self, name: str) -> Tuple[int, str]:
         """Registers a one-job runner; returns its ID and the encoded configuration run.sh takes."""
+        # Before GitHub registers it: a listing of the runners that GitHub answers meanwhile may name it already. Kept
+        # when the request fails, too: GitHub may have registered it all the same.
+        self.registered.add(name)
         _, body = self._request(
             "POST",
             f"/orgs/{self.config.org}/actions/runners/generate-jitconfig",
@@ -362,12 +374,7 @@ class Multipass:
                 return
             self.timeouts_in_a_row = 0
             self.recovering = True
-        try:
-            self.recover()
-        finally:
-            with self.recovery_lock:
-                self.recovering = False
-                self.last_recovery = time.monotonic()
+        self._recover_and_record()
 
     def recover(self) -> None:
         """
@@ -410,7 +417,7 @@ class Multipass:
             LOG.error("restarting multipassd failed (exit %s): %s", started.returncode, started.stderr.strip())
             return
         # Not through run(): a timeout here must not count toward another recovery.
-        deadline = time.monotonic() + 300
+        deadline = time.monotonic() + RECOVER_WAIT_SECONDS
         while time.monotonic() < deadline:
             try:
                 answer = subprocess.run(
@@ -427,8 +434,45 @@ class Multipass:
                     return
             except subprocess.TimeoutExpired:
                 LOG.info("multipassd doesn't answer yet")
-            time.sleep(10)
+            time.sleep(RECOVER_POLL_SECONDS)
         LOG.error("multipassd still doesn't answer after the restart")
+
+    def recover_if_not_answering(self) -> None:
+        """
+        Windows, at startup, before any slot's first multipass command: one multipass list, which gets
+        STARTUP_CHECK_SECONDS, and a recovery at once (see recover()) if multipassd doesn't answer in that time.
+        Otherwise the slots' first commands would each wait MULTIPASS_TIMEOUT_SECONDS, one slot after another (they
+        take turns at LIFECYCLE), before RECOVER_AFTER_TIMEOUTS of them brought the recovery.
+
+        A list that fails rather than hangs is an answer, and a multipass that can't run isn't for a recovery to mend:
+        both are logged, and the slots retry as they would without the check. A recovery that doesn't bring multipassd
+        back is logged too; the slots' timeouts bring the next one, RECOVER_INTERVAL_SECONDS after it.
+        """
+        LOG.debug("multipass list --format json")
+        try:
+            # Not through run(): this timeout is acted on here, not counted toward a later recovery.
+            result = subprocess.run(
+                [self.path, "list", "--format", "json"],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                errors="replace",
+                timeout=STARTUP_CHECK_SECONDS,
+                check=False,
+            )
+        except subprocess.TimeoutExpired:
+            LOG.warning("multipass list took over %d s at startup", STARTUP_CHECK_SECONDS)
+        except OSError as error:
+            LOG.warning("could not run %s at startup: %s", self.path, error)
+            return
+        else:
+            if result.returncode != 0:
+                LOG.warning("multipass list exited %d at startup: %s", result.returncode, result.stderr.strip())
+            return
+        with self.recovery_lock:
+            self.timeouts_in_a_row = 0
+            self.recovering = True
+        self._recover_and_record()
 
     @staticmethod
     def powershell(script: str, timeout: int) -> subprocess.CompletedProcess:
@@ -767,6 +811,18 @@ class Multipass:
                 self.sessions[name] = running + [session]
         return session
 
+    def _recover_and_record(self) -> None:
+        """
+        Runs recover(), which the caller has marked as running (recovering, under recovery_lock), and records when it
+        ended, from which RECOVER_INTERVAL_SECONDS counts.
+        """
+        try:
+            self.recover()
+        finally:
+            with self.recovery_lock:
+                self.recovering = False
+                self.last_recovery = time.monotonic()
+
     def _slot_lock(self, name: str) -> threading.Lock:
         """
         :param name: the slot.
@@ -797,16 +853,160 @@ def on_ac_power() -> bool:
     return "Battery Power" not in first_line
 
 
+class LeftoverRunners:
+    """
+    This host's runners from an earlier run (<host>-<slot>-<8 hex>), which a run that was stopped at once, crashed or
+    lost power left registered, online or offline: their removal, in rounds (see watch()).
+
+    One that GitHub doesn't report busy is removed at once, so that no job reaches it before its slot is restored. A
+    busy one is removed once its slot has been restored, which ends every runner in it, or once GitHub no longer
+    reports it busy. GitHub can refuse to remove a runner it still reports busy (it answers 422), even after its slot
+    is restored: that runner is tried again in the next round. Once every leftover found is removed, GitHub is asked
+    again, and the removal is done when a listing finds none: a runner deleted elsewhere while GitHub pages through the
+    list can shift a leftover out of the listing. A runner this run registered (GitHub.registered) is never a leftover.
+    """
+
+    def __init__(self, config: Config, github: GitHub):
+        self.github = github
+        # The slot's name is the first group.
+        self.pattern = re.compile(f"({re.escape(config.host)}-\\d+)-[0-9a-f]{{8}}")
+        # The leftovers not removed yet, by ID: their name, slot, and whether GitHub's listing said they were busy
+        # (until the first round has used that). None until GitHub has listed them.
+        self.pending: Optional[Dict[int, dict]] = None
+        # The IDs of the leftovers removed, or found gone: a listing that still names one isn't a new leftover.
+        self.removed: Set[int] = set()
+        # The slots restored since runnerd started: no runner from before runs in them.
+        self.restored_slots: Set[str] = set()
+        self.lock = threading.Lock()
+        # Set by restored(): watch()'s next round comes at once.
+        self.wake = threading.Event()
+
+    def remove(self) -> bool:
+        """
+        One round: removes each leftover that may go. When none is pending (at the start, and once every one found is
+        removed), GitHub lists them first: the round is the last one when that listing finds none. A GitHub call that
+        fails is logged, and what it was for waits for the next round.
+
+        :return: True once a listing has found no leftover; False while some wait, or GitHub couldn't list them.
+        """
+        while True:
+            if not self.pending:
+                try:
+                    self.pending = self._list()
+                except GitHubError as error:
+                    LOG.warning("could not list leftover runners (%s): trying again in %d s", error, RETRY_SECONDS)
+                    return False
+                if not self.pending:
+                    return True
+            # Each listing names only leftovers not in removed, and this removes each one or keeps it pending: the
+            # loop ends.
+            for runner_id, runner in sorted(self.pending.items()):
+                try:
+                    if self._remove_one(runner_id, runner):
+                        del self.pending[runner_id]
+                        self.removed.add(runner_id)
+                except GitHubError as error:
+                    LOG.warning(
+                        "could not remove leftover runner %s (runner %d): %s; trying again in %d s",
+                        runner["name"],
+                        runner_id,
+                        error,
+                        RETRY_SECONDS,
+                    )
+            if self.pending:
+                return False
+
+    def restored(self, slot: str) -> None:
+        """
+        A slot calls this once it's restored (or deleted, to be relaunched): no runner from before runs in it any more.
+
+        :param slot: the slot.
+        """
+        with self.lock:
+            self.restored_slots.add(slot)
+        self.wake.set()
+
+    def watch(self, draining: threading.Event) -> None:
+        """
+        In a thread of its own: rounds of remove(), every RETRY_SECONDS and at once when a slot is restored, until no
+        leftover is left, or draining. One left then is looked for again at the next start.
+
+        :param draining: set once the run drains.
+        """
+        while not draining.is_set():
+            self.wake.clear()
+            if self.remove():
+                return
+            self.wake.wait(RETRY_SECONDS)
+
+    def _list(self) -> Dict[int, dict]:
+        """
+        :return: the leftovers GitHub lists now, by ID, each logged.
+        :raises GitHubError: when GitHub can't list the runners.
+        """
+        runners = list(self.github.runners())
+        leftovers = {}
+        for runner in runners:
+            match = self.pattern.fullmatch(runner["name"])
+            # Read after the listing: a runner a slot registered while GitHub answered is in registered by now.
+            if match is None or runner["name"] in self.github.registered or runner["id"] in self.removed:
+                continue
+            busy = bool(runner["busy"])
+            leftovers[runner["id"]] = {"name": runner["name"], "slot": match.group(1), "listed_busy": busy}
+            LOG.info(
+                "leftover runner %s (runner %d) is %s%s",
+                runner["name"],
+                runner["id"],
+                runner["status"],
+                f" and busy: removing it once {match.group(1)} is restored" if busy else "",
+            )
+        return leftovers
+
+    def _remove_one(self, runner_id: int, runner: dict) -> bool:
+        """
+        Removes the leftover, if it may go: once its slot is restored, or while GitHub doesn't report it busy.
+
+        :param runner_id: its ID.
+        :param runner: its name, slot and, until the first round has used it, listed_busy.
+        :return: True once it's gone; False while it's busy in a slot not restored yet.
+        :raises GitHubError: when GitHub fails to answer, or refuses to remove it (it can, while it reports it busy).
+        """
+        with self.lock:
+            restored = runner["slot"] in self.restored_slots
+        if not restored:
+            # The listing's answer, the first round; GitHub's, after that.
+            busy = runner.pop("listed_busy") if "listed_busy" in runner else self.github.busy(runner_id)
+            if busy is None:
+                LOG.info("leftover runner %s (runner %d) is gone", runner["name"], runner_id)
+                return True
+            if busy:
+                return False
+        LOG.info("removing leftover runner %s (runner %d)", runner["name"], runner_id)
+        if not self.github.delete(runner_id):
+            LOG.info("leftover runner %s (runner %d) was gone already", runner["name"], runner_id)
+        return True
+
+
 class Slot(threading.Thread):
     """One VM serving one job at a time, forever."""
 
-    def __init__(self, name: str, config: Config, multipass: Multipass, github: GitHub, draining: threading.Event):
+    def __init__(
+        self,
+        name: str,
+        config: Config,
+        multipass: Multipass,
+        github: GitHub,
+        draining: threading.Event,
+        leftovers: Optional[LeftoverRunners] = None,
+    ):
         super().__init__(name=name, daemon=True)
         self.slot = name
         self.config = config
         self.multipass = multipass
         self.github = github
         self.draining = draining
+        # Told every time the slot is restored; None: no leftovers to tell.
+        self.leftovers = leftovers
         self.lock = threading.Lock()
         self.runner_id: Optional[int] = None
         self.process: Optional[subprocess.Popen] = None
@@ -852,6 +1052,7 @@ class Slot(threading.Thread):
                 LOG.info("[%s] restoring the clean snapshot", self.slot)
                 self.multipass.stop(self.slot, discard=True)
                 self.multipass.restore(self.slot)
+                self._restored()
                 if self.multipass.hyperv:
                     self.multipass.configure_hyperv(self.slot)
                 LOG.info("[%s] starting", self.slot)
@@ -861,6 +1062,7 @@ class Slot(threading.Thread):
             with LIFECYCLE:
                 LOG.info("[%s] relaunching from %s", self.slot, self.config.cloud_init)
                 self.multipass.delete(self.slot)
+                self._restored()
             self.multipass.launch(self.slot, self.config)
 
     def serve_one_job(self) -> None:
@@ -960,6 +1162,15 @@ class Slot(threading.Thread):
             LOG.info("[%s] %s", self.slot, line.rstrip())
         returncode = process.wait()
         LOG.info("[%s] the session to runner %s exited %d", self.slot, runner_name, returncode)
+
+    def _restored(self) -> None:
+        """
+        Tells the leftovers, if any, that no runner from before runs in the slot any more. It only records that: the
+        GitHub calls it leads to are watch()'s, in a thread of their own, so neither a slow GitHub nor its refusal
+        holds up the slot.
+        """
+        if self.leftovers is not None:
+            self.leftovers.restored(self.slot)
 
     def _runner_still_runs(self, runner_id: int) -> bool:
         """
@@ -1061,17 +1272,6 @@ def build(config: Config, multipass: Multipass, force: bool) -> int:
         LOG.error("failed: %s", ", ".join(failures))
         return 1
     return 0
-
-
-def remove_leftover_runners(config: Config, github: GitHub) -> None:
-    """
-    Deregisters this host's offline runners (<host>-<slot>-<8 hex>): ones a run that crashed or was killed left behind.
-    """
-    pattern = re.compile(re.escape(config.host) + r"-\d+-[0-9a-f]{8}")
-    for runner in list(github.runners()):
-        if pattern.fullmatch(runner["name"]) and runner["status"] == "offline":
-            LOG.info("removing leftover runner %s (runner %d)", runner["name"], runner["id"])
-            github.delete(runner["id"])
 
 
 class Pool:
@@ -1249,7 +1449,10 @@ def run(config: Config, multipass: Multipass) -> int:
         multipass.hyperv = True
         multipass.dynamic_memory = config.dynamic_memory
     draining = threading.Event()
-    pool = Pool(config, [Slot(name, config, multipass, github, draining) for name in config.slot_names()], draining)
+    leftovers = LeftoverRunners(config, github)
+    pool = Pool(
+        config, [Slot(name, config, multipass, github, draining, leftovers) for name in config.slot_names()], draining
+    )
 
     if sys.platform == "darwin":
         # Keeps the Mac awake on AC power for as long as runnerd runs. A closed lid without an external display
@@ -1257,12 +1460,10 @@ def run(config: Config, multipass: Multipass) -> int:
         subprocess.Popen(["/usr/bin/caffeinate", "-s", "-w", str(os.getpid())])  # pylint: disable=consider-using-with
 
     LOG.info("%d slots, labels %s", len(pool.slots), ",".join(config.labels))
-    try:
-        remove_leftover_runners(config, github)
-    except GitHubError:
-        # Right after boot the network may not be up yet. The leftovers are only clutter, and GitHub drops offline
-        # runners on its own; the slots retry their own GitHub calls.
-        LOG.exception("could not remove leftover runners; carrying on")
+    # In a thread of its own: right after boot GitHub may not answer yet, and the slots needn't wait for it.
+    threading.Thread(target=leftovers.watch, args=(draining,), name="leftovers", daemon=True).start()
+    if sys.platform == "win32":
+        multipass.recover_if_not_answering()
     # Until now no slot has started, and a signal stops runnerd as it would any program, at once.
     pool.install_signal_handlers()
     try:
