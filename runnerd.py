@@ -288,9 +288,6 @@ class ScriptDirectory:
     """
     The host directory holding RUNNER_SCRIPT, with Unix line endings, for multipass transfer. The first runner that
     needs it makes it, and runnerd removes it on its way out (close()); build, status and destroy make none.
-
-    Multipass.runner() transfers the script by its relative name, from this directory: a Windows path's drive letter
-    would read as an instance name.
     """
 
     def __init__(self) -> None:
@@ -326,6 +323,21 @@ class ScriptDirectory:
                     raise MultipassError(f"could not write {RUNNER_SCRIPT_NAME} in {directory}: {error}") from error
                 self._path = directory
             return self._path
+
+    def source(self) -> Tuple[str, str]:
+        """
+        Where multipass transfer takes the script from: a path relative to the directory above this one, which the
+        transfer runs in.
+
+        A relative path, because a Windows path's drive letter would read as an instance name. And not run in this
+        directory itself: Windows doesn't remove a directory that a running process works in, so a transfer still
+        running when runnerd exits (a second stop signal doesn't wait for it) would keep close() from removing it.
+
+        :return: the directory to run multipass transfer in, and the script's path relative to it.
+        :raises MultipassError: as path() does.
+        """
+        directory = self.path()
+        return os.path.dirname(directory), f"{os.path.basename(directory)}/{RUNNER_SCRIPT_NAME}"
 
     def close(self) -> None:
         """Removes the directory, if a runner made one, and keeps another from being made."""
@@ -732,13 +744,8 @@ class Multipass:
         """
         # multipass exec on Windows never closes the remote end's standard input, so nothing here relies on it: the
         # script goes in with multipass transfer, and every multipass command gets an empty standard input.
-        self.run(
-            "transfer",
-            RUNNER_SCRIPT_NAME,
-            f"{name}:{RUNNER_SCRIPT_PATH}",
-            timeout=60,
-            cwd=self.script_directory.path(),
-        )
+        cwd, source = self.script_directory.source()
+        self.run("transfer", source, f"{name}:{RUNNER_SCRIPT_PATH}", timeout=60, cwd=cwd)
         return self._session(name, "run", jit_config)
 
     def follow(self, name: str) -> subprocess.Popen:

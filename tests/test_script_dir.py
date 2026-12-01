@@ -51,8 +51,11 @@ def test_nothing_made_until_a_runner_needs_it(cli, made_dirs):
     assert not made_dirs
 
 
-def test_runner_makes_the_script_once_and_close_removes_it(cli, made_dirs, monkeypatch):
-    """The first runner writes the script, with Unix line endings, and transfers it from there; close() removes it."""
+def test_runner_makes_the_script_once_and_close_removes_it(cli, made_dirs, monkeypatch, tmp_path):
+    """
+    The first runner writes the script, with Unix line endings, and each transfers it by a relative path from the
+    directory above (so that a transfer running in it can't keep Windows from removing it); close() removes it.
+    """
     monkeypatch.setattr(runnerd.subprocess, "Popen", lambda *args, **kwargs: FakeSession())
     multipass = Multipass("multipass")
     multipass.runner("mac-1", "jit")
@@ -60,9 +63,12 @@ def test_runner_makes_the_script_once_and_close_removes_it(cli, made_dirs, monke
     assert len(made_dirs) == 1
     with open(os.path.join(made_dirs[0], "runner.sh"), "rb") as script:
         assert script.read() == RUNNER_SCRIPT.encode()
-    transfers = [options["cwd"] for call, options in zip(cli.calls, cli.options) if call[0] == "transfer"]
-    assert transfers == [made_dirs[0], made_dirs[0]]
-    assert cli.commands("transfer")[0] == ["transfer", "runner.sh", "mac-1:/tmp/runner.sh"]
+    transfers = [(call, options["cwd"]) for call, options in zip(cli.calls, cli.options) if call[0] == "transfer"]
+    assert transfers == [
+        (["transfer", "runnerd-0/runner.sh", "mac-1:/tmp/runner.sh"], str(tmp_path)),
+        (["transfer", "runnerd-0/runner.sh", "mac-2:/tmp/runner.sh"], str(tmp_path)),
+    ]
+    assert os.path.isfile(os.path.join(str(tmp_path), "runnerd-0/runner.sh"))
     multipass.close()
     assert not os.path.exists(made_dirs[0])
     multipass.close()
