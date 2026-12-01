@@ -3,6 +3,7 @@
 import os
 import signal
 import subprocess
+import sys
 import threading
 import time
 from types import SimpleNamespace
@@ -237,8 +238,37 @@ def test_power_query_that_fails_is_ac(monkeypatch, caplog, failure):
     assert "taking it for AC power" in caplog.text
 
 
-def test_real_signals_wake_serve(monkeypatch, pools):
-    """SIGTERM twice, sent to runnerd's process while serve() waits in the main thread, stops it at once."""
+def raise_in_this_thread(signum: int) -> None:
+    """
+    Raises the signal in the calling thread. Python's C handler then runs there, not in the main thread, so serve()
+    wakes only through the wakeup fd; and on Windows it calls the handler, where os.kill() would end the process.
+
+    :param signum: the signal.
+    """
+    signal.raise_signal(signum)
+
+
+def kill_this_process(signum: int) -> None:
+    """
+    Sends the signal to this process, as launchd and kill(1) do. POSIX only: on Windows, os.kill() ends the process.
+
+    :param signum: the signal.
+    """
+    os.kill(os.getpid(), signum)
+
+
+@pytest.mark.parametrize(
+    "send",
+    [
+        raise_in_this_thread,
+        pytest.param(
+            kill_this_process,
+            marks=pytest.mark.skipif(sys.platform == "win32", reason="os.kill() ends the process on Windows"),
+        ),
+    ],
+)
+def test_real_signals_wake_serve(monkeypatch, pools, send):
+    """Two real SIGTERMs, from another thread while serve() waits in the main thread, stop it at once."""
     monkeypatch.setattr(runnerd, "SLOT_POLL_SECONDS", 30)
     draining = threading.Event()
     slot = FakeSlot("mac-1", draining, drains_promptly=False)
@@ -248,9 +278,9 @@ def test_real_signals_wake_serve(monkeypatch, pools):
 
     def send_two():
         time.sleep(0.2)
-        os.kill(os.getpid(), signal.SIGTERM)
+        send(signal.SIGTERM)
         time.sleep(0.2)
-        os.kill(os.getpid(), signal.SIGTERM)
+        send(signal.SIGTERM)
 
     sender = threading.Thread(target=send_two)
     pool.install_signal_handlers()
