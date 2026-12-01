@@ -27,12 +27,10 @@ import logging
 import os
 import re
 import select
-import shutil
 import signal
 import socket
 import subprocess
 import sys
-import tempfile
 import threading
 import time
 import urllib.error
@@ -45,7 +43,6 @@ API_URL = "https://api.github.com"
 SNAPSHOT = "clean"
 # setup-runner-slot in base.yaml writes it last; a slot without it isn't usable.
 READY_MARKER = "/var/lib/runner-slot/ready"
-RUNNER_SCRIPT_NAME = "runner.sh"
 RUNNER_SCRIPT_PATH = "/tmp/runner.sh"
 # The runner's side of a slot, run as the runner user (see Multipass.runner, follow and runner_alive):
 #   run <jitconfig>  runs the runner for one job with its output in a file, and follows the file until the runner
@@ -284,74 +281,6 @@ class GitHub:
             page += 1
 
 
-class ScriptDirectory:
-    """
-    The host directory holding RUNNER_SCRIPT, with Unix line endings, for multipass transfer. The first runner that
-    needs it makes it, and runnerd removes it on its way out (close()); build, status and destroy make none.
-    """
-
-    def __init__(self) -> None:
-        self._path: Optional[str] = None
-        # Set by close(): a slot thread still running after it (a second stop signal doesn't wait for them) makes no
-        # new directory.
-        self._closed = False
-        self._lock = threading.Lock()
-
-    def path(self) -> str:
-        """
-        The directory, made on first use.
-
-        :return: its path.
-        :raises MultipassError: when the directory or the script can't be written (nothing is left behind then), or
-            close() has already run: runnerd is on its way out, and a directory made now would outlive it.
-        """
-        with self._lock:
-            if self._closed:
-                raise MultipassError("runnerd is exiting: no new runners")
-            if self._path is None:
-                try:
-                    directory = tempfile.mkdtemp(prefix="runnerd-")
-                except OSError as error:
-                    raise MultipassError(f"could not make a directory for {RUNNER_SCRIPT_NAME}: {error}") from error
-                try:
-                    with open(
-                        os.path.join(directory, RUNNER_SCRIPT_NAME), "w", encoding="utf-8", newline="\n"
-                    ) as script:
-                        script.write(RUNNER_SCRIPT)
-                except OSError as error:
-                    shutil.rmtree(directory, ignore_errors=True)
-                    raise MultipassError(f"could not write {RUNNER_SCRIPT_NAME} in {directory}: {error}") from error
-                self._path = directory
-            return self._path
-
-    def source(self) -> Tuple[str, str]:
-        """
-        Where multipass transfer takes the script from: a path relative to the directory above this one, which the
-        transfer runs in.
-
-        A relative path, because a Windows path's drive letter would read as an instance name. And not run in this
-        directory itself: Windows doesn't remove a directory that a running process works in, so a transfer still
-        running when runnerd exits (a second stop signal doesn't wait for it) would keep close() from removing it.
-
-        :return: the directory to run multipass transfer in, and the script's path relative to it.
-        :raises MultipassError: as path() does.
-        """
-        directory = self.path()
-        return os.path.dirname(directory), f"{os.path.basename(directory)}/{RUNNER_SCRIPT_NAME}"
-
-    def close(self) -> None:
-        """Removes the directory, if a runner made one, and keeps another from being made."""
-        with self._lock:
-            self._closed = True
-            directory, self._path = self._path, None
-        if directory is None:
-            return
-        try:
-            shutil.rmtree(directory)
-        except OSError as error:
-            LOG.warning("could not remove %s: %s", directory, error)
-
-
 class Multipass:
     """The multipass CLI, by its full path."""
 
@@ -372,19 +301,13 @@ class Multipass:
         # The runners' multipass exec sessions, which a recovery ends: see recover().
         self.sessions: List[subprocess.Popen] = []
         self.sessions_lock = threading.Lock()
-        # Where runner() transfers RUNNER_SCRIPT from.
-        self.script_directory = ScriptDirectory()
-
-    def close(self) -> None:
-        """Removes the directory runner() transferred RUNNER_SCRIPT from (see ScriptDirectory.close())."""
-        self.script_directory.close()
 
     def run(
         self,
         *args: str,
         check: bool = True,
         timeout: int = MULTIPASS_TIMEOUT_SECONDS,
-        cwd: Optional[str] = None,
+        stdin: bytes = b"",
     ) -> subprocess.CompletedProcess:
         """
         Runs a multipass command, and returns once it's done.
@@ -392,23 +315,14 @@ class Multipass:
         :param args: the command and its arguments, such as "stop", "mac-1".
         :param check: whether a non-zero exit raises.
         :param timeout: seconds until the command is killed; past it, it counts toward a recovery (see timed_out).
-        :param cwd: the directory to run it in; the current one if None.
+        :param stdin: the command's standard input, as bytes, so that Windows doesn't turn its line endings into CRLF;
+            empty by default.
         :return: the finished command, its output decoded.
         :raises MultipassError: when the command times out or can't start, or, with check, exits non-zero.
         """
         LOG.debug("multipass %s", " ".join(args))
         try:
-            result = subprocess.run(
-                [self.path, *args],
-                stdin=subprocess.DEVNULL,
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                timeout=timeout,
-                check=False,
-                cwd=cwd,
-            )
+            result = subprocess.run([self.path, *args], input=stdin, capture_output=True, timeout=timeout, check=False)
         except subprocess.TimeoutExpired as error:
             command = " ".join(args)
             self.timed_out()
@@ -417,10 +331,14 @@ class Multipass:
             raise MultipassError(f"could not run {self.path}: {error}") from error
         with self.recovery_lock:
             self.timeouts_in_a_row = 0
+        # Decoded as text mode would, line endings included.
+        stdout, stderr = (
+            output.decode("utf-8", errors="replace").replace("\r\n", "\n") for output in (result.stdout, result.stderr)
+        )
         if check and result.returncode != 0:
             command = " ".join(args)
-            raise MultipassError(f"multipass {command} exited {result.returncode}: {result.stderr.strip()}")
-        return result
+            raise MultipassError(f"multipass {command} exited {result.returncode}: {stderr.strip()}")
+        return subprocess.CompletedProcess(result.args, result.returncode, stdout, stderr)
 
     def timed_out(self) -> None:
         """Counts a timed-out command, and recovers multipassd once enough of them come in a row."""
@@ -739,13 +657,12 @@ class Multipass:
         :param name: the slot.
         :param jit_config: the runner's encoded just-in-time configuration.
         :return: the session, whose output is the runner's.
-        :raises MultipassError: when the script can't be written or transferred, multipass can't start, or runnerd is
-            exiting (see close()).
+        :raises MultipassError: when the script can't be transferred or multipass can't start.
         """
         # multipass exec on Windows never closes the remote end's standard input, so nothing here relies on it: the
-        # script goes in with multipass transfer, and every multipass command gets an empty standard input.
-        cwd, source = self.script_directory.source()
-        self.run("transfer", source, f"{name}:{RUNNER_SCRIPT_PATH}", timeout=60, cwd=cwd)
+        # script goes in with multipass transfer, which reads it from its own standard input ("-"). No file on the
+        # host holds it, so there's nothing to remove afterwards.
+        self.run("transfer", "-", f"{name}:{RUNNER_SCRIPT_PATH}", timeout=60, stdin=RUNNER_SCRIPT.encode())
         return self._session(name, "run", jit_config)
 
     def follow(self, name: str) -> subprocess.Popen:
@@ -1381,16 +1298,13 @@ def main() -> int:
     threading.excepthook = log_uncaught_in_thread
     config = Config(args.config)
     multipass = Multipass(config.multipass)
-    try:
-        if args.command == "build":
-            return build(config, multipass, args.force)
-        if args.command == "run":
-            return run(config, multipass)
-        if args.command == "status":
-            return status(config, multipass)
-        return destroy(config, multipass)
-    finally:
-        multipass.close()
+    if args.command == "build":
+        return build(config, multipass, args.force)
+    if args.command == "run":
+        return run(config, multipass)
+    if args.command == "status":
+        return status(config, multipass)
+    return destroy(config, multipass)
 
 
 if __name__ == "__main__":

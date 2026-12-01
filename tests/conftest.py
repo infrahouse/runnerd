@@ -82,27 +82,39 @@ class FakeMultipassCLI:
         args = list(argv[1:])
         self.calls.append(args)
         self.options.append(kwargs)
+        code, stdout, stderr = self.answer(args)
+        if not kwargs.get("text"):
+            # runnerd reads multipass's output as bytes, as subprocess gives it without text=True.
+            return subprocess.CompletedProcess(argv, code, stdout.encode(), stderr.encode())
+        return subprocess.CompletedProcess(argv, code, stdout, stderr)
+
+    def answer(self, args: List[str]) -> Tuple[int, str, str]:
+        """
+        What multipass answers a command with, and what the command changes.
+
+        :param args: the command and its arguments.
+        :return: the exit code, standard output and standard error.
+        """
         word = args[0]
         if word in self.failures:
             code, message = self.failures[word]
-            return subprocess.CompletedProcess(argv, code, "", message)
+            return code, "", message
         if word == "list":
             listing = [
                 {"name": name, "state": state, "ipv4": [], "release": "24.04 LTS"}
                 for name, state in self.instances.items()
             ]
-            stdout = self.list_stdout if self.list_stdout is not None else json.dumps({"list": listing})
-            return subprocess.CompletedProcess(argv, 0, stdout, "")
+            return 0, self.list_stdout if self.list_stdout is not None else json.dumps({"list": listing}), ""
         if word == "stop":
             name = args[-1]
             if "--force" not in args and (self.instances.get(name) != "Running" or self.refuse_graceful_stop):
-                return subprocess.CompletedProcess(argv, 2, "", f"stop failed: {name} didn't stop")
+                return 2, "", f"stop failed: {name} didn't stop"
             self.instances[name] = "Stopped"
         if word == "delete":
             self.instances.pop(args[-1], None)
         if word == "exec":
-            return subprocess.CompletedProcess(argv, 0, self.exec_stdout, "")
-        return subprocess.CompletedProcess(argv, 0, "", "")
+            return 0, self.exec_stdout, ""
+        return 0, "", ""
 
 
 @pytest.fixture(name="cli")

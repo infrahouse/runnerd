@@ -329,7 +329,6 @@ def test_sessions_run_the_script(monkeypatch):
     multipass = Multipass("multipass")
     multipass.runner("mac-1", "encoded-jit-config")
     multipass.follow("mac-1")
-    multipass.close()
     prefix = ["multipass", "exec", "mac-1", "--", "sudo", "-u", "runner", "-H", "bash", "/tmp/runner.sh"]
     assert started == [prefix + ["run", "encoded-jit-config"], prefix + ["follow"]]
 
