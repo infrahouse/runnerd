@@ -7,7 +7,7 @@ import threading
 import pytest
 
 import runnerd
-from runnerd import RUNNER_SCRIPT, Multipass, main
+from runnerd import RUNNER_SCRIPT, Multipass, MultipassError, main
 
 
 class FakeSession:
@@ -78,3 +78,29 @@ def test_status_leaves_no_directory(cli, made_dirs, monkeypatch, config_path, ca
     assert main() == 0
     assert "mac-1" in capsys.readouterr().out
     assert not made_dirs
+
+
+def test_a_failed_write_leaves_no_directory(cli, made_dirs, monkeypatch):
+    """When the script can't be written, the directory just made is removed, and the runner fails with a retry."""
+
+    def disk_full(*_args, **_kwargs):
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(runnerd, "open", disk_full, raising=False)
+    multipass = Multipass("multipass")
+    with pytest.raises(MultipassError, match="No space left"):
+        multipass.runner("mac-1", "jit")
+    assert len(made_dirs) == 1
+    assert not os.path.exists(made_dirs[0])
+    assert not cli.commands("transfer")
+    multipass.close()
+
+
+def test_no_directory_after_close(cli, made_dirs):
+    """A slot thread still running after close() (a second stop signal) makes no new directory, and no runner."""
+    multipass = Multipass("multipass")
+    multipass.close()
+    with pytest.raises(MultipassError, match="exiting"):
+        multipass.runner("mac-1", "jit")
+    assert not made_dirs
+    assert not cli.commands("transfer")

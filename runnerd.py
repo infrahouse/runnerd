@@ -263,6 +263,59 @@ class GitHub:
             page += 1
 
 
+class ScriptDirectory:
+    """
+    The host directory holding RUNNER_SCRIPT, with Unix line endings, for multipass transfer. The first runner that
+    needs it makes it, and runnerd removes it on its way out (close()); build, status and destroy make none.
+    """
+
+    def __init__(self) -> None:
+        self._path: Optional[str] = None
+        # Set by close(): a slot thread still running after it (a second stop signal doesn't wait for them) makes no
+        # new directory.
+        self._closed = False
+        self._lock = threading.Lock()
+
+    def path(self) -> str:
+        """
+        The directory, made on first use.
+
+        :return: its path.
+        :raises MultipassError: when the directory or the script can't be written (nothing is left behind then), or
+            close() has already run: runnerd is on its way out, and a directory made now would outlive it.
+        """
+        with self._lock:
+            if self._closed:
+                raise MultipassError("runnerd is exiting: no new runners")
+            if self._path is None:
+                try:
+                    directory = tempfile.mkdtemp(prefix="runnerd-")
+                except OSError as error:
+                    raise MultipassError(f"could not make a directory for {RUNNER_SCRIPT_NAME}: {error}") from error
+                try:
+                    with open(
+                        os.path.join(directory, RUNNER_SCRIPT_NAME), "w", encoding="utf-8", newline="\n"
+                    ) as script:
+                        script.write(RUNNER_SCRIPT)
+                except OSError as error:
+                    shutil.rmtree(directory, ignore_errors=True)
+                    raise MultipassError(f"could not write {RUNNER_SCRIPT_NAME} in {directory}: {error}") from error
+                self._path = directory
+            return self._path
+
+    def close(self) -> None:
+        """Removes the directory, if a runner made one, and keeps another from being made."""
+        with self._lock:
+            self._closed = True
+            directory, self._path = self._path, None
+        if directory is None:
+            return
+        try:
+            shutil.rmtree(directory)
+        except OSError as error:
+            LOG.warning("could not remove %s: %s", directory, error)
+
+
 class Multipass:
     """The multipass CLI, by its full path."""
 
@@ -283,21 +336,12 @@ class Multipass:
         # The runners' multipass exec sessions, which a recovery ends: see recover().
         self.sessions: List[subprocess.Popen] = []
         self.sessions_lock = threading.Lock()
-        # The host directory holding RUNNER_SCRIPT for multipass transfer: made by the first runner that needs it, and
-        # removed by close(). None until then, so build, status and destroy leave nothing behind.
-        self._script_dir: Optional[str] = None
-        self._script_lock = threading.Lock()
+        # Where runner() transfers RUNNER_SCRIPT from.
+        self.script_directory = ScriptDirectory()
 
     def close(self) -> None:
-        """Removes the host directory that held RUNNER_SCRIPT, if a runner made one. runnerd calls it on its way out."""
-        with self._script_lock:
-            directory, self._script_dir = self._script_dir, None
-        if directory is None:
-            return
-        try:
-            shutil.rmtree(directory)
-        except OSError as error:
-            LOG.warning("could not remove %s: %s", directory, error)
+        """Removes the directory runner() transferred RUNNER_SCRIPT from (see ScriptDirectory.close())."""
+        self.script_directory.close()
 
     def run(
         self,
@@ -632,7 +676,8 @@ class Multipass:
         :param name: the slot.
         :param jit_config: the runner's encoded just-in-time configuration.
         :return: the session, whose output is the runner's.
-        :raises MultipassError: when the script can't be transferred or multipass can't start.
+        :raises MultipassError: when the script can't be written or transferred, multipass can't start, or runnerd is
+            exiting (see close()).
         """
         # multipass exec on Windows never closes the remote end's standard input, so nothing here relies on it: the
         # script goes in with multipass transfer, and every multipass command gets an empty standard input.
@@ -641,7 +686,7 @@ class Multipass:
             RUNNER_SCRIPT_NAME,
             f"{name}:{RUNNER_SCRIPT_PATH}",
             timeout=60,
-            cwd=self._script_directory(),
+            cwd=self.script_directory.path(),
         )
         return self._session(name, "run", jit_config)
 
@@ -698,24 +743,6 @@ class Multipass:
         with self.sessions_lock:
             self.sessions = [running for running in self.sessions if running.poll() is None] + [session]
         return session
-
-    def _script_directory(self) -> str:
-        """
-        The host directory holding RUNNER_SCRIPT, with Unix line endings, made on first use.
-
-        runner() transfers the script by its relative name, from this directory: a Windows path's drive letter would
-        read as an instance name.
-
-        :return: the directory's path.
-        """
-        with self._script_lock:
-            if self._script_dir is None:
-                directory = tempfile.mkdtemp(prefix="runnerd-")
-                path = os.path.join(directory, RUNNER_SCRIPT_NAME)
-                with open(path, "w", encoding="utf-8", newline="\n") as script:
-                    script.write(RUNNER_SCRIPT)
-                self._script_dir = directory
-            return self._script_dir
 
 
 def on_ac_power() -> bool:
