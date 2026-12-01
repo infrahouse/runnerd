@@ -319,9 +319,13 @@ What runnerd does on its own, and logs:
 - When the `multipass exec` session to a runner ends, runnerd asks the slot whether the runner still runs (whether
   the `run.sh --jitconfig` that runnerd started is still a process there) before it restores the slot. A session
   that dropped (multipassd restarting, say) while the job goes on is followed again ("following it again" in the
-  log). Until multipass can answer, the slot waits and asks again every minute; it never restores a slot on a guess,
-  nor because GitHub no longer lists the runner, nor because a recovery turned its VM off: it asks the VM as it is
-  then. On Windows, when multipass can't say how a slot's VM is (Unknown, or `multipass list` failing, as a
+  log). A slot whose VM has booted since runnerd started the runner has no runner left, whatever brought the VM back
+  up (a recovery, `multipass exec`, a job that rebooted it): runnerd reads the VM's boot ID
+  (`/proc/sys/kernel/random/boot_id`) before it starts a runner, and the runner starts only in that boot. When the
+  boot ID has changed by the time runnerd asks, the slot restores at once ("has booted since its runner started" in
+  the log). Until multipass can answer, the slot waits and asks again every minute; it never restores a slot on a
+  guess, nor because GitHub no longer lists the runner, nor because a recovery turned its VM off: it asks the VM as
+  it is then. On Windows, when multipass can't say how a slot's VM is (Unknown, or `multipass list` failing, as a
   recovery can leave it), Hyper-V is asked, and a VM that is off runs no runner.
 - A slot that multipass reports Unknown, Suspended or Starting, as a multipassd recovery on Windows can leave it, or
   one that doesn't stop gracefully, is forced off (`multipass stop --force`, Multipass 1.14 or later) before it's
