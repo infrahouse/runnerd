@@ -9,8 +9,9 @@ import logging
 import threading
 import time
 import urllib.error
+import urllib.request
 from types import SimpleNamespace
-from typing import Dict, List, Optional
+from typing import Dict, Iterator, List, Optional
 
 import pytest
 
@@ -35,13 +36,18 @@ class FakeGitHub:
     """
     The GitHub methods LeftoverRunners calls, on a list of runners. events records the calls.
 
-    A listing raises the exceptions in list_failures first, one per listing. busy() answers from busy_answers by
-    runner ID (False when it has none; a list is answered in order). delete() raises a GitHubError for a runner in
-    refusals as many times as given there (GitHub refusing a runner it reports busy), and is False for one in gone.
+    A listing raises the exceptions in list_failures first, one per listing; then it gives the next list in listings,
+    if any is left, as GitHub's pages can when runners come and go between them, and the runners in listing after
+    that. busy() answers from busy_answers by runner ID (False when it has none; a list is answered in order).
+    delete() raises a GitHubError for a runner in refusals as many times as given there (GitHub refusing a runner it
+    reports busy). Otherwise it takes the runner out of listing, unless keep_listed (GitHub listing it a little longer),
+    and is False for one in gone.
     """
 
     def __init__(self, runners: List[dict]) -> None:
         self.listing = list(runners)
+        self.listings: List[List[dict]] = []
+        self.keep_listed = False
         self.registered: set = set()
         self.list_failures: List[Exception] = []
         self.busy_answers: Dict[int, object] = {}
@@ -49,12 +55,12 @@ class FakeGitHub:
         self.gone: set = set()
         self.events: list = []
 
-    def runners(self):
+    def runners(self) -> Iterator[dict]:
         """The organization's runners, or the next failure in list_failures."""
         self.events.append("list")
         if self.list_failures:
             raise self.list_failures.pop(0)
-        yield from list(self.listing)
+        yield from list(self.listings.pop(0) if self.listings else self.listing)
 
     def busy(self, runner_id: int) -> Optional[bool]:
         """Records the question, and answers from busy_answers."""
@@ -70,6 +76,8 @@ class FakeGitHub:
         if self.refusals.get(runner_id):
             self.refusals[runner_id] -= 1
             raise GitHubError(f"GitHub DELETE /orgs/example/actions/runners/{runner_id}: 422 runner is busy")
+        if not self.keep_listed:
+            self.listing = [runner for runner in self.listing if runner["id"] != runner_id]
         return runner_id not in self.gone
 
     def deletes(self) -> List[int]:
@@ -120,7 +128,7 @@ def test_busy_leftover_is_removed_once_its_slot_is_restored(config, caplog):
     leftovers.restored("mac-1")
     assert leftovers.remove() is True
     assert github.deletes() == [2, 1]
-    assert github.events.count("list") == 1
+    assert github.events.count("list") == 2, "once to find them, and once more to find none left"
 
 
 def test_busy_leftover_that_finishes_its_job_is_removed(config):
@@ -178,6 +186,29 @@ def test_leftover_of_a_slot_this_run_doesnt_serve(config):
     assert leftovers.remove() is False
     assert leftovers.remove() is True
     assert github.deletes() == [1]
+
+
+def test_leftover_a_listing_missed_is_removed(config):
+    """
+    A leftover the first listing misses (other runners deleted while GitHub paged through the list, say) is removed
+    once a later listing names it: the removal ends only when a listing finds no leftover.
+    """
+    missed = listed(2, "mac-2-89abcdef")
+    github = FakeGitHub([listed(1, "mac-1-0123abcd"), missed])
+    github.listings.append([listed(1, "mac-1-0123abcd")])
+    assert LeftoverRunners(config, github).remove() is True
+    assert github.deletes() == [1, 2]
+    assert github.events.count("list") == 3
+
+
+def test_removed_leftover_github_still_lists_isnt_removed_again(config):
+    """A leftover GitHub still lists right after its delete, or after a 404, isn't taken for a new leftover."""
+    github = FakeGitHub([listed(1, "mac-1-0123abcd"), listed(2, "mac-2-89abcdef")])
+    github.keep_listed = True
+    github.gone.add(2)
+    assert LeftoverRunners(config, github).remove() is True
+    assert github.deletes() == [1, 2]
+    assert github.events.count("list") == 2
 
 
 def test_github_unreachable_at_startup(config, caplog):
@@ -277,7 +308,7 @@ def test_jit_config_records_the_name_before_github_registers_it(config, monkeypa
     github = GitHub(config)
     seen = []
 
-    def register(request, **_kwargs):
+    def register(request: urllib.request.Request, **_kwargs) -> io.BytesIO:
         seen.append(json.loads(request.data)["name"] in github.registered)
         response = io.BytesIO(json.dumps({"runner": {"id": 7}, "encoded_jit_config": "jit"}).encode())
         response.status = 201
@@ -292,7 +323,7 @@ def test_jit_config_records_the_name_before_github_registers_it(config, monkeypa
 def test_jit_config_that_fails_keeps_the_name(config, monkeypatch):
     """A registration that fails keeps its name in registered: GitHub may have registered it all the same."""
 
-    def fail(request, **_kwargs):
+    def fail(request: urllib.request.Request, **_kwargs) -> io.BytesIO:
         raise urllib.error.URLError("connection reset")
 
     monkeypatch.setattr(runnerd.urllib.request, "urlopen", fail)

@@ -860,8 +860,10 @@ class LeftoverRunners:
 
     One that GitHub doesn't report busy is removed at once, so that no job reaches it before its slot is restored. A
     busy one is removed once its slot has been restored, which ends every runner in it, or once GitHub no longer
-    reports it busy. Until GitHub notices that a busy runner has gone, it refuses to remove it: that runner is tried
-    again in the next round. A runner this run registered (GitHub.registered) is never a leftover.
+    reports it busy. GitHub can refuse to remove a runner it still reports busy (it answers 422), even after its slot
+    is restored: that runner is tried again in the next round. Once every leftover found is removed, GitHub is asked
+    again, and the removal is done when a listing finds none: a runner deleted elsewhere while GitHub pages through the
+    list can shift a leftover out of the listing. A runner this run registered (GitHub.registered) is never a leftover.
     """
 
     def __init__(self, config: Config, github: GitHub):
@@ -871,6 +873,8 @@ class LeftoverRunners:
         # The leftovers not removed yet, by ID: their name, slot, and whether GitHub's listing said they were busy
         # (until the first round has used that). None until GitHub has listed them.
         self.pending: Optional[Dict[int, dict]] = None
+        # The IDs of the leftovers removed, or found gone: a listing that still names one isn't a new leftover.
+        self.removed: Set[int] = set()
         # The slots restored since runnerd started: no runner from before runs in them.
         self.restored_slots: Set[str] = set()
         self.lock = threading.Lock()
@@ -879,30 +883,38 @@ class LeftoverRunners:
 
     def remove(self) -> bool:
         """
-        One round: lists the leftovers, if GitHub hasn't yet, and removes each one that may go. A GitHub call that
+        One round: removes each leftover that may go. When none is pending (at the start, and once every one found is
+        removed), GitHub lists them first: the round is the last one when that listing finds none. A GitHub call that
         fails is logged, and what it was for waits for the next round.
 
-        :return: True once no leftover is left; False while some wait, or GitHub couldn't list them.
+        :return: True once a listing has found no leftover; False while some wait, or GitHub couldn't list them.
         """
-        if self.pending is None:
-            try:
-                self.pending = self._list()
-            except GitHubError as error:
-                LOG.warning("could not list leftover runners (%s): trying again in %d s", error, RETRY_SECONDS)
+        while True:
+            if not self.pending:
+                try:
+                    self.pending = self._list()
+                except GitHubError as error:
+                    LOG.warning("could not list leftover runners (%s): trying again in %d s", error, RETRY_SECONDS)
+                    return False
+                if not self.pending:
+                    return True
+            # Each listing names only leftovers not in removed, and this removes each one or keeps it pending: the
+            # loop ends.
+            for runner_id, runner in sorted(self.pending.items()):
+                try:
+                    if self._remove_one(runner_id, runner):
+                        del self.pending[runner_id]
+                        self.removed.add(runner_id)
+                except GitHubError as error:
+                    LOG.warning(
+                        "could not remove leftover runner %s (runner %d): %s; trying again in %d s",
+                        runner["name"],
+                        runner_id,
+                        error,
+                        RETRY_SECONDS,
+                    )
+            if self.pending:
                 return False
-        for runner_id, runner in sorted(self.pending.items()):
-            try:
-                if self._remove_one(runner_id, runner):
-                    del self.pending[runner_id]
-            except GitHubError as error:
-                LOG.warning(
-                    "could not remove leftover runner %s (runner %d): %s; trying again in %d s",
-                    runner["name"],
-                    runner_id,
-                    error,
-                    RETRY_SECONDS,
-                )
-        return not self.pending
 
     def restored(self, slot: str) -> None:
         """
@@ -937,7 +949,7 @@ class LeftoverRunners:
         for runner in runners:
             match = self.pattern.fullmatch(runner["name"])
             # Read after the listing: a runner a slot registered while GitHub answered is in registered by now.
-            if match is None or runner["name"] in self.github.registered:
+            if match is None or runner["name"] in self.github.registered or runner["id"] in self.removed:
                 continue
             busy = bool(runner["busy"])
             leftovers[runner["id"]] = {"name": runner["name"], "slot": match.group(1), "listed_busy": busy}
@@ -957,7 +969,7 @@ class LeftoverRunners:
         :param runner_id: its ID.
         :param runner: its name, slot and, until the first round has used it, listed_busy.
         :return: True once it's gone; False while it's busy in a slot not restored yet.
-        :raises GitHubError: when GitHub fails to answer, or refuses to remove it.
+        :raises GitHubError: when GitHub fails to answer, or refuses to remove it (it can, while it reports it busy).
         """
         with self.lock:
             restored = runner["slot"] in self.restored_slots

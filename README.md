@@ -306,10 +306,11 @@ What runnerd does on its own, and logs:
 - At start, runnerd removes this host's runners from an earlier run (named `<host>-<slot>-<8 hex>`), which a run that
   was stopped at once, crashed or lost power left registered. One that GitHub doesn't report busy goes at once, online
   or offline, so that no job reaches it before its slot is restored. A busy one goes once runnerd has restored its
-  slot, which ends it, or once GitHub no longer reports it busy. GitHub refuses to remove a runner it still reports
-  busy, even after its slot is restored, until it notices the runner is gone: runnerd tries again every minute. If
-  GitHub can't be reached at start, runnerd asks again every minute, and leaves alone the runners it has registered by
-  then. A drain stops the removal; the next start takes it up again.
+  slot, which ends it, or once GitHub no longer reports it busy. GitHub can refuse to remove a runner that it still
+  reports busy (it answers 422), even after its slot is restored: runnerd then tries again every minute. Once it has
+  removed every leftover it found, runnerd asks GitHub again, and stops when GitHub lists none. If GitHub can't be
+  reached at start, runnerd asks again every minute, and leaves alone the runners it has registered by then. A drain
+  stops the removal; the next start takes it up again.
 - On Windows, before any slot starts, runnerd asks multipassd for one `multipass list`, and gives it 60 s. If it
   doesn't answer in that time, runnerd recovers it at once: it ends multipassd, turns the slots' VMs off in Hyper-V,
   and starts the service again. Without the check, each slot's first command would wait its own 120 s, one slot after

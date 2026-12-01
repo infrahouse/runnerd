@@ -6,8 +6,10 @@ first multipass command, instead of after one timeout per slot.
 import logging
 import subprocess
 import threading
+from typing import Callable, List
 
 import pytest
+from conftest import FakeMultipassCLI
 
 import runnerd
 from runnerd import Config, LeftoverRunners, Multipass, Pool
@@ -15,7 +17,7 @@ from runnerd import Config, LeftoverRunners, Multipass, Pool
 SLOTS = ["windows-1", "windows-2"]
 
 
-def answer_scripts(cli, answers_after_restart: bool):
+def answer_scripts(cli: FakeMultipassCLI, answers_after_restart: bool) -> Callable[[str], subprocess.CompletedProcess]:
     """
     Answers the recovery's PowerShell scripts: every VM turns off, and the service starts.
 
@@ -104,7 +106,7 @@ def test_multipass_list_that_fails_is_an_answer(cli, caplog):
 def test_multipass_that_cant_run(caplog, monkeypatch):
     """A multipass that can't run is logged, and isn't recovered: the slots retry as they would without the check."""
 
-    def missing(argv, **_kwargs):
+    def missing(argv: List[str], **_kwargs) -> subprocess.CompletedProcess:
         if argv[0] == runnerd.POWERSHELL:
             raise AssertionError("no recovery")
         raise FileNotFoundError(2, "No such file or directory", argv[0])
@@ -166,7 +168,7 @@ def test_run_looks_for_leftovers_in_a_thread(config_path, monkeypatch, serve):
     threads = []
     watched = threading.Event()
 
-    def watch(_leftovers, _draining):
+    def watch(_leftovers: LeftoverRunners, _draining: threading.Event) -> None:
         threads.append(threading.current_thread().name)
         watched.set()
 
