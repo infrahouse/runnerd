@@ -52,7 +52,7 @@ def test_busy_reads_the_runner(make_config, monkeypatch):
 
 
 def test_busy_is_none_for_a_runner_github_removed(make_config, monkeypatch):
-    """A 404 means the runner is no longer registered: busy() is None."""
+    """A 404 (the runner is gone, or the token can't see it) makes busy() None: neither busy nor idle."""
 
     def not_found(request, timeout):
         raise urllib.error.HTTPError(request.full_url, 404, "Not Found", {}, io.BytesIO(b""))
