@@ -1,9 +1,11 @@
 """Tests for Pool: draining on the first signal, stopping at once on the second, and a slot that crashes."""
 
+import os
 import signal
 import threading
 import time
 from types import SimpleNamespace
+from typing import Callable, Iterator, List
 
 import pytest
 
@@ -58,23 +60,43 @@ def fast_polls(monkeypatch):
     monkeypatch.setattr(runnerd, "DRAIN_POLL_SECONDS", 0.01)
 
 
-def make_pool(*slot_options: dict):
+@pytest.fixture(name="pools")
+def fixture_pools() -> Iterator[List[Pool]]:
     """
-    A Pool on AC power, with one FakeSlot per dict of options.
+    Closes the Pools a test appends here when it ends.
 
-    :return: the Pool, and its serve() running in a thread whose result goes into the returned dict.
+    :return: the list to append to.
     """
-    draining = threading.Event()
-    slots = [FakeSlot(f"mac-{number}", draining, **options) for number, options in enumerate(slot_options, 1)]
-    pool = Pool(SimpleNamespace(require_ac_power=False), slots, draining)
-    result: dict = {}
-    serving = threading.Thread(target=lambda: result.update(code=pool.serve()), daemon=True)
-    serving.start()
-    time.sleep(0.05)
-    return pool, serving, result
+    made: List[Pool] = []
+    yield made
+    for pool in made:
+        for slot in pool.slots:
+            slot.finish.set()
+        pool.close()
 
 
-def test_first_signal_drains_and_waits_for_the_slots():
+@pytest.fixture(name="make_pool")
+def fixture_make_pool(pools) -> Callable[..., tuple]:
+    """
+    :return: a function that makes a Pool on AC power, with one FakeSlot per dict of options, and starts its serve()
+        in a thread; it returns the Pool, the thread, and a dict that gets serve()'s result.
+    """
+
+    def make(*slot_options: dict, require_ac_power: bool = False) -> tuple:
+        draining = threading.Event()
+        slots = [FakeSlot(f"mac-{number}", draining, **options) for number, options in enumerate(slot_options, 1)]
+        pool = Pool(SimpleNamespace(require_ac_power=require_ac_power), slots, draining)
+        pools.append(pool)
+        result: dict = {}
+        serving = threading.Thread(target=lambda: result.update(code=pool.serve()), daemon=True)
+        serving.start()
+        time.sleep(0.05)
+        return pool, serving, result
+
+    return make
+
+
+def test_first_signal_drains_and_waits_for_the_slots(make_pool):
     """The first signal drains: idle runners are released, and serve() returns 0 once every slot has stopped."""
     pool, serving, result = make_pool({}, {"drains_promptly": False})
     pool.on_signal(signal.SIGTERM, None)
@@ -87,10 +109,11 @@ def test_first_signal_drains_and_waits_for_the_slots():
     assert result == {"code": 0}
 
 
-def test_second_signal_stops_without_waiting_for_busy_slots():
+def test_second_signal_stops_without_waiting_for_busy_slots(make_pool):
     """The second signal ends every runner and returns at once, even with slots still busy with their VMs."""
     pool, serving, result = make_pool({"drains_promptly": False}, {"drains_promptly": False})
     pool.on_signal(signal.SIGINT, None)
+    time.sleep(0.1)
     pool.on_signal(signal.SIGINT, None)
     serving.join(timeout=5)
     assert not serving.is_alive()
@@ -109,7 +132,7 @@ def test_second_signal_stops_without_waiting_for_busy_slots():
         [{"crash": "at once"}, {"crash": "at once"}],
     ],
 )
-def test_a_crashed_slot_drains_the_rest_and_exits_1(monkeypatch, slot_options):
+def test_a_crashed_slot_drains_the_rest_and_exits_1(monkeypatch, make_pool, slot_options):
     """
     A slot whose thread ends on an unexpected error makes the Pool drain and return 1, to be restarted: also when it
     was the only slot, or every slot crashed, before serve() first looked.
@@ -121,7 +144,7 @@ def test_a_crashed_slot_drains_the_rest_and_exits_1(monkeypatch, slot_options):
     assert pool.crashed() == [slot.slot for slot in pool.slots if slot.crash]
 
 
-def test_a_slot_that_crashes_while_draining_exits_1(monkeypatch):
+def test_a_slot_that_crashes_while_draining_exits_1(monkeypatch, make_pool):
     """A slot that crashes after draining began (stopping its VM, say) still makes serve() return 1."""
     monkeypatch.setattr(threading, "excepthook", lambda args: None)
     pool, serving, result = make_pool({"crash": "draining"}, {})
@@ -130,7 +153,7 @@ def test_a_slot_that_crashes_while_draining_exits_1(monkeypatch):
     assert result == {"code": 1}
 
 
-def test_release_idle_goes_on_past_a_github_error():
+def test_release_idle_goes_on_past_a_github_error(pools):
     """A slot whose runner can't be released is logged; the other slots' runners are still released."""
     draining = threading.Event()
     failing, other = FakeSlot("mac-1", draining), FakeSlot("mac-2", draining)
@@ -139,5 +162,69 @@ def test_release_idle_goes_on_past_a_github_error():
         raise GitHubError("no network")
 
     failing.release_if_idle = github_fails
-    Pool(SimpleNamespace(require_ac_power=False), [failing, other], draining).release_idle()
+    pool = Pool(SimpleNamespace(require_ac_power=False), [failing, other], draining)
+    pools.append(pool)
+    pool.release_idle()
     assert other.calls == ["release_if_idle"]
+
+
+def test_two_signals_during_the_quiet_wait_stop_at_once(monkeypatch, make_pool):
+    """
+    Two signals while serve() waits out its 30 s between power checks stop it at once: it doesn't finish the wait,
+    nor drain first.
+    """
+    monkeypatch.setattr(runnerd, "POWER_POLL_SECONDS", 30)
+    pool, serving, result = make_pool({"drains_promptly": False})
+    began = time.monotonic()
+    pool.on_signal(signal.SIGTERM, None)
+    pool.on_signal(signal.SIGTERM, None)
+    serving.join(timeout=5)
+    assert result == {"code": 0}
+    assert time.monotonic() - began < 1
+    assert pool.slots[0].calls[-1] == "kill"
+
+
+def test_releasing_on_battery_doesnt_hold_up_a_stop(monkeypatch, make_pool):
+    """GitHub calls that release idle runners on battery don't keep serve() from acting on a second signal."""
+    monkeypatch.setattr(runnerd, "POWER_POLL_SECONDS", 30)
+    monkeypatch.setattr(runnerd, "on_ac_power", lambda: False)
+    github_answers = threading.Event()
+    monkeypatch.setattr(FakeSlot, "release_if_idle", lambda slot: github_answers.wait(30))
+    pool, serving, result = make_pool({"drains_promptly": False}, require_ac_power=True)
+    began = time.monotonic()
+    pool.on_signal(signal.SIGTERM, None)
+    pool.on_signal(signal.SIGTERM, None)
+    serving.join(timeout=5)
+    github_answers.set()
+    assert result == {"code": 0}
+    assert time.monotonic() - began < 1
+
+
+def test_real_signals_wake_serve(monkeypatch, pools):
+    """SIGTERM twice, sent to runnerd's process while serve() waits in the main thread, stops it at once."""
+    monkeypatch.setattr(runnerd, "POWER_POLL_SECONDS", 30)
+    draining = threading.Event()
+    slot = FakeSlot("mac-1", draining, drains_promptly=False)
+    pool = Pool(SimpleNamespace(require_ac_power=False), [slot], draining)
+    pools.append(pool)
+    handlers = signal.getsignal(signal.SIGINT), signal.getsignal(signal.SIGTERM)
+
+    def send_two():
+        time.sleep(0.2)
+        os.kill(os.getpid(), signal.SIGTERM)
+        time.sleep(0.2)
+        os.kill(os.getpid(), signal.SIGTERM)
+
+    sender = threading.Thread(target=send_two)
+    pool.install_signal_handlers()
+    try:
+        began = time.monotonic()
+        sender.start()
+        assert pool.serve() == 0
+        assert time.monotonic() - began < 2
+    finally:
+        sender.join()
+        pool.close()
+    assert (signal.getsignal(signal.SIGINT), signal.getsignal(signal.SIGTERM)) == handlers
+    assert draining.is_set()
+    assert slot.calls == ["release_if_idle", "kill"]

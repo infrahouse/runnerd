@@ -13,19 +13,23 @@ Commands:
   destroy  delete the slots
 
 Stopping `run`: the first SIGINT or SIGTERM drains (no new runners; idle ones are deregistered; busy ones finish their
-job), a second one stops at once and fails the jobs in progress, without waiting for a slot busy with its VM.
+job). A second one stops runnerd at once, without waiting for a slot busy with its VM. It doesn't stop the VMs: a job
+in progress can run on, unwatched, until the next `run` restores its slot.
 
 Python 3.9 or later, standard library only.
 """
 
 import argparse
+import contextlib
 import http.client
 import json
 import logging
 import os
 import re
+import select
 import shutil
 import signal
+import socket
 import subprocess
 import sys
 import tempfile
@@ -1044,7 +1048,7 @@ def remove_leftover_runners(config: Config, github: GitHub) -> None:
 class Pool:
     """
     The slots of `run`, and how they stop. The first SIGINT or SIGTERM drains: no new runners, idle ones are
-    deregistered, busy ones finish their job. A second one stops at once, failing the jobs in progress.
+    deregistered, busy ones finish their job. A second one stops at once (see stop_now()).
     """
 
     def __init__(self, config: Config, slots: List[Slot], draining: threading.Event):
@@ -1056,30 +1060,86 @@ class Pool:
         self.config = config
         self.slots = slots
         self.draining = draining
-        # Set by the second signal: serve() returns without waiting for the slots.
-        self.stopping = threading.Event()
+        # The signals received, in order: on_signal() records them, and serve() acts on them.
+        self.signals: List[int] = []
+        # A byte written to wake_writer ends serve()'s wait on wake_reader at once (see wake()).
+        self.wake_reader, self.wake_writer = socket.socketpair()
+        self.wake_reader.setblocking(False)
+        self.wake_writer.setblocking(False)
+        # The wakeup fd and the SIGINT and SIGTERM handlers install_signal_handlers() replaced, for close().
+        self.replaced: Optional[tuple] = None
         # A slot's thread ended on an error it can't retry: serve() returns 1.
         self.failed = False
+
+    def install_signal_handlers(self) -> None:
+        """
+        Sends SIGINT and SIGTERM to on_signal(). A signal also writes to wake_writer as it arrives (the wakeup fd):
+        Windows doesn't interrupt serve()'s wait for one, so its handler would run only once the wait was over.
+        """
+        self.replaced = (
+            signal.set_wakeup_fd(self.wake_writer.fileno()),
+            signal.signal(signal.SIGINT, self.on_signal),
+            signal.signal(signal.SIGTERM, self.on_signal),
+        )
+
+    def close(self) -> None:
+        """
+        Once serve() has returned: puts back what install_signal_handlers() replaced, so that a signal stops runnerd
+        as it would any program, and closes the wake-up socket.
+        """
+        if self.replaced is not None:
+            wakeup_fd, on_sigint, on_sigterm = self.replaced
+            signal.set_wakeup_fd(wakeup_fd)
+            signal.signal(signal.SIGINT, on_sigint)
+            signal.signal(signal.SIGTERM, on_sigterm)
+            self.replaced = None
+        self.wake_reader.close()
+        self.wake_writer.close()
+
+    def on_signal(self, signum: int, _frame: Optional[FrameType]) -> None:
+        """
+        SIGINT and SIGTERM: records the signal, and wakes serve(), which acts on it. Python runs this between any two
+        bytecodes of the main thread, perhaps while that thread holds a lock, so it takes none and logs nothing.
+
+        :param signum: the signal.
+        """
+        self.signals.append(signum)
+        self.wake()
+
+    def wake(self) -> None:
+        """Ends serve()'s wait at once, or its next one."""
+        # A full socket (BlockingIOError) already holds a wake-up.
+        with contextlib.suppress(OSError):
+            self.wake_writer.send(b"\0")
+
+    def wait(self, seconds: float) -> None:
+        """
+        Waits that long, or until wake().
+
+        :param seconds: the longest wait.
+        """
+        readable, _, _ = select.select([self.wake_reader], [], [], seconds)
+        if readable:
+            with contextlib.suppress(BlockingIOError):
+                while self.wake_reader.recv(4096):
+                    continue
 
     def drain(self) -> None:
         """Drains the slots, and releases their idle runners in the background."""
         self.draining.set()
         threading.Thread(target=self.release_idle, daemon=True).start()
 
-    def on_signal(self, signum: int, _frame: Optional[FrameType]) -> None:
+    def stop_now(self) -> None:
         """
-        SIGINT and SIGTERM: the first drains, the second stops at once.
+        Ends every runner's session and the slots' waits on their runners, without waiting for a slot that is
+        restoring, booting or stopping its VM: its thread ends with the process.
 
-        :param signum: the signal.
+        The VMs aren't stopped, and ending a multipass exec session doesn't end the runner in the slot: a job in
+        progress can run on, unwatched, until the next run stops and restores every slot before it serves.
         """
-        if not self.draining.is_set():
-            LOG.info("signal %d: draining (busy runners finish their job; again to stop now)", signum)
-            self.drain()
-        else:
-            LOG.info("signal %d: stopping now", signum)
-            self.stopping.set()
-            for slot in self.slots:
-                slot.kill()
+        self.draining.set()
+        for slot in self.slots:
+            slot.kill()
 
     def release_idle(self) -> None:
         """Deregisters every slot's runner that no job has reached yet. A slot GitHub fails for is logged."""
@@ -1100,33 +1160,40 @@ class Pool:
         """
         Starts the slots, and waits until they have all stopped after draining, or a second signal.
 
+        Nothing here waits on GitHub or on a slot: GitHub calls run in threads of their own, and a signal ends the
+        wait between two checks. A second signal returns at once.
+
         :return: 0, or 1 when a slot stopped on an error it can't retry: launchd or the scheduled task then starts
             runnerd again.
         """
         for slot in self.slots:
             slot.start()
         was_on_ac = True
-        while any(slot.is_alive() for slot in self.slots):
-            if self.stopping.is_set():
-                # Not waiting for a slot that is restoring, booting or stopping its VM: its thread ends with the
-                # process. The next run stops and restores every slot before it serves.
+        while True:
+            if len(self.signals) >= 2:
                 busy = [slot.slot for slot in self.slots if slot.is_alive()]
-                LOG.info("stopping now, without waiting for %s", ", ".join(busy))
+                LOG.info("signal %d: stopping now, without waiting for %s", self.signals[1], ", ".join(busy) or "-")
+                self.stop_now()
                 break
+            if self.signals and not self.draining.is_set():
+                LOG.info("signal %d: draining (busy runners finish their job; again to stop now)", self.signals[0])
+                self.drain()
             crashed = self.crashed()
             if crashed and not self.failed:
                 LOG.error("%s stopped on an unexpected error: draining, to exit and be restarted", ", ".join(crashed))
                 self.failed = True
                 if not self.draining.is_set():
                     self.drain()
+            if not any(slot.is_alive() for slot in self.slots):
+                break
             if self.config.require_ac_power and not self.draining.is_set():
                 now_on_ac = on_ac_power()
                 if was_on_ac and not now_on_ac:
                     LOG.info("on battery: releasing idle runners")
-                    self.release_idle()
+                    threading.Thread(target=self.release_idle, daemon=True).start()
                 was_on_ac = now_on_ac
-            time.sleep(DRAIN_POLL_SECONDS if self.draining.is_set() else POWER_POLL_SECONDS)
-        # A slot that crashed after the last check, or before the first: the loop above ends once no slot is alive.
+            self.wait(DRAIN_POLL_SECONDS if self.draining.is_set() else POWER_POLL_SECONDS)
+        # A slot that crashed after the last check: the loop above ends once no slot is alive.
         if self.crashed():
             self.failed = True
         return 1 if self.failed else 0
@@ -1145,8 +1212,6 @@ def run(config: Config, multipass: Multipass) -> int:
         multipass.dynamic_memory = config.dynamic_memory
     draining = threading.Event()
     pool = Pool(config, [Slot(name, config, multipass, github, draining) for name in config.slot_names()], draining)
-    signal.signal(signal.SIGINT, pool.on_signal)
-    signal.signal(signal.SIGTERM, pool.on_signal)
 
     if sys.platform == "darwin":
         # Keeps the Mac awake on AC power for as long as runnerd runs. A closed lid without an external display
@@ -1160,7 +1225,12 @@ def run(config: Config, multipass: Multipass) -> int:
         # Right after boot the network may not be up yet. The leftovers are only clutter, and GitHub drops offline
         # runners on its own; the slots retry their own GitHub calls.
         LOG.exception("could not remove leftover runners; carrying on")
-    return pool.serve()
+    # Until now no slot has started, and a signal stops runnerd as it would any program, at once.
+    pool.install_signal_handlers()
+    try:
+        return pool.serve()
+    finally:
+        pool.close()
 
 
 def status(config: Config, multipass: Multipass) -> int:

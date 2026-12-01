@@ -271,11 +271,12 @@ with the same commands.
 
 - `runnerd.py status --config <host>.json` shows the slots.
 - Stopping `run`: the first Ctrl-C or SIGTERM drains it (idle runners are deregistered, busy ones finish their job).
-  A second one stops it at once and fails the jobs in progress, without waiting for a slot that is restoring,
-  booting or stopping its VM; the next `run` restores every slot before it serves. On Windows,
-  `schtasks /End /TN runnerd` stops it at once. On the Mac, `launchctl bootout "gui/$(id -u)/com.infrahouse.runnerd"`
-  drains it and keeps launchd from starting it again, as `KeepAlive` does after any other exit; busy runners get the
-  plist's `ExitTimeOut` (600 s).
+  A second one stops it at once, without waiting for a slot that is restoring, booting or stopping its VM. It doesn't
+  stop the VMs, though, and ending runnerd's `multipass exec` sessions doesn't end the runners in them: a job in
+  progress can run on, unwatched, until the next `run` stops and restores every slot before it serves. On Windows,
+  `schtasks /End /TN runnerd` stops it at once, the same way. On the Mac,
+  `launchctl bootout "gui/$(id -u)/com.infrahouse.runnerd"` drains it and keeps launchd from starting it again, as
+  `KeepAlive` does after any other exit; busy runners get the plist's `ExitTimeOut` (600 s).
 - Rebuild the slots (`build --force`, with runnerd stopped) when GitHub releases a new runner (bump the version and
   both SHA-256s in `base.yaml` first), and once a month for Ubuntu's security updates. Between rebuilds every job
   boots the same snapshot, so its packages get no newer. A runner that is behind updates itself at the start of every
