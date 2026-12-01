@@ -1,4 +1,4 @@
 # Development tools only: runnerd itself needs nothing outside Python's standard library.
-black ~= 25.11
+black ~=26.10
 pylint ~=4.1
 pytest ~= 8.4
