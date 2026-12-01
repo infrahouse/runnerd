@@ -1,0 +1,13 @@
+{
+  "org": "infrahouse",
+  "host": "mac",
+  "multipass": "/usr/local/bin/multipass",
+  "slots": 3,
+  "cpus": 4,
+  "memory": "16G",
+  "disk": "60G",
+  "labels": ["ci", "ephemeral", "ARM64", "location:home", "host:mac"],
+  "token_command": ["/usr/bin/security", "find-generic-password", "-s", "runnerd-github-token", "-w"],
+  "require_ac_power": true,
+  "reset": "snapshot"
+}

@@ -1,0 +1,687 @@
+#!/usr/bin/env python3
+"""runnerd: ephemeral GitHub Actions runners in Multipass VMs on a workstation.
+
+Each slot is an Ubuntu 24.04 VM built once from base.yaml and snapshotted, stopped, as "clean". For every job, runnerd
+restores the slot to that snapshot, boots it, asks GitHub for a just-in-time (JIT) registration, and starts the runner
+in the slot with it. The runner takes one job and exits, GitHub drops the registration, and the slot is restored again:
+nothing a job leaves behind reaches the next one.
+
+Commands:
+  build    create the slots from base.yaml and snapshot them (once, and after changing base.yaml: --force)
+  run      keep every slot serving jobs until stopped
+  status   show the slots
+  destroy  delete the slots
+
+Stopping `run`: the first SIGINT or SIGTERM drains (no new runners; idle ones are deregistered; busy ones finish their
+job), a second one stops at once and fails the jobs in progress.
+
+Python 3.9 or later, standard library only.
+"""
+
+import argparse
+import json
+import logging
+import os
+import re
+import signal
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import urllib.error
+import urllib.request
+import uuid
+from typing import Iterator, List, Optional, Tuple
+
+API_URL = "https://api.github.com"
+SNAPSHOT = "clean"
+# setup-runner-slot in base.yaml writes it last; a slot without it isn't usable.
+READY_MARKER = "/var/lib/runner-slot/ready"
+RUN_ONCE_PATH = "/tmp/run-once.sh"
+# Runs the runner for one job with its output in a file, and follows the file until the runner exits (tail --pid).
+# The session that runs this script ends when the runner does, whatever the job left running.
+RUN_ONCE = """#!/bin/bash
+set -u
+# There is no EC2 instance metadata service here. Without this, every AWS SDK client a job creates without credentials
+# first waits about 2 s for one to answer; the jobs' processes inherit it from the runner.
+export AWS_EC2_METADATA_DISABLED=true
+# UTC, as on GitHub's and the organization's runners. A slot built before base.yaml set the time zone has the
+# host's.
+export TZ=UTC
+log=/home/runner/runner.log
+/home/runner/actions-runner/run.sh --jitconfig "$1" > "$log" 2>&1 < /dev/null &
+pid=$!
+tail -n +1 -F --pid="$pid" "$log" 2> /dev/null
+wait "$pid"
+"""
+POWER_POLL_SECONDS = 30
+# A multipass command that doesn't say otherwise gets this long; past it, it's killed and the slot retries.
+MULTIPASS_TIMEOUT_SECONDS = 120
+LAUNCH_TIMEOUT_SECONDS = 1800
+# A slot's stop, restore and start take this lock, so the multipass daemon is asked for one change at a time.
+LIFECYCLE = threading.Lock()
+RETRY_SECONDS = 60
+# Windows: after this many multipass commands in a row time out, runnerd restarts multipassd (see Multipass.recover).
+RECOVER_AFTER_TIMEOUTS = 3
+# ... and not more often than this.
+RECOVER_INTERVAL_SECONDS = 600
+POWERSHELL = r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe"
+
+LOG = logging.getLogger("runnerd")
+
+
+def megabytes(size: str) -> int:
+    """'512M', '4G', '4GB' -> megabytes."""
+    match = re.fullmatch(r"(\d+)\s*([MG])B?", str(size).strip(), re.IGNORECASE)
+    if not match:
+        raise ValueError(f"{size!r} is not a size like 512M or 4G")
+    return int(match.group(1)) * (1024 if match.group(2).upper() == "G" else 1)
+
+
+def parse_dynamic_memory(raw: dict) -> dict:
+    """Checks dynamic_memory's settings; returns them in megabytes."""
+    missing = [key for key in ("minimum", "startup", "maximum") if key not in raw]
+    if missing:
+        raise ValueError(f"dynamic_memory is missing {', '.join(missing)}")
+    minimum, startup, maximum = (megabytes(raw[key]) for key in ("minimum", "startup", "maximum"))
+    buffer = int(raw.get("buffer", 20))
+    if not minimum <= startup <= maximum:
+        raise ValueError("dynamic_memory needs minimum <= startup <= maximum")
+    if not 5 <= buffer <= 2000:
+        raise ValueError("dynamic_memory's buffer is a percentage from 5 to 2000")
+    return {"minimum": minimum, "startup": startup, "maximum": maximum, "buffer": buffer}
+
+
+class Config:
+    """The host's settings, from a JSON file (see mac.json and windows.json)."""
+
+    def __init__(self, path: str):
+        with open(path, encoding="utf-8") as config_file:
+            raw = json.load(config_file)
+        here = os.path.dirname(os.path.abspath(path))
+        self.org: str = raw["org"]
+        self.host: str = raw["host"]
+        self.multipass: str = raw["multipass"]
+        self.slots: int = int(raw["slots"])
+        self.cpus: int = int(raw.get("cpus", 4))
+        self.memory: str = raw.get("memory", "16G")
+        self.disk: str = raw.get("disk", "60G")
+        self.image: str = raw.get("image", "noble")
+        self.cloud_init: str = os.path.join(here, raw.get("cloud_init", "base.yaml"))
+        self.labels: List[str] = list(raw["labels"])
+        self.runner_group_id: int = int(raw.get("runner_group_id", 1))
+        self.token_command: Optional[List[str]] = raw.get("token_command")
+        self.token_file: Optional[str] = raw.get("token_file")
+        self.require_ac_power: bool = bool(raw.get("require_ac_power", False))
+        self.reset: str = raw.get("reset", "snapshot")
+        # Windows only: Hyper-V Dynamic Memory for the slots, {"minimum": "2G", "startup": "4G", "maximum": "16G",
+        # "buffer": 20}. Absent: each slot holds its fixed `memory` the whole time it runs.
+        self.dynamic_memory: Optional[dict] = None
+        if raw.get("dynamic_memory"):
+            self.dynamic_memory = parse_dynamic_memory(raw["dynamic_memory"])
+
+        if self.slots < 1:
+            raise ValueError("slots must be at least 1")
+        if not self.labels:
+            raise ValueError("labels must name at least one label")
+        if bool(self.token_command) == bool(self.token_file):
+            raise ValueError("set exactly one of token_command and token_file")
+        if self.reset not in ("snapshot", "relaunch"):
+            raise ValueError("reset is snapshot or relaunch")
+
+    def slot_names(self) -> List[str]:
+        return [f"{self.host}-{number}" for number in range(1, self.slots + 1)]
+
+    def token(self) -> str:
+        """Reads the token every time, so that a rotated one is picked up without a restart."""
+        if self.token_command:
+            result = subprocess.run(self.token_command, check=True, capture_output=True, text=True)
+            token = result.stdout.strip()
+        else:
+            with open(self.token_file, encoding="utf-8") as token_file:
+                token = token_file.read().strip()
+        if not token:
+            raise RuntimeError("the GitHub token is empty")
+        return token
+
+
+class GitHub:
+    """The three self-hosted runner endpoints runnerd needs, for an organization."""
+
+    def __init__(self, config: Config):
+        self.config = config
+
+    def _request(self, method: str, path: str, body: Optional[dict] = None) -> Tuple[int, Optional[dict]]:
+        data = json.dumps(body).encode() if body is not None else None
+        request = urllib.request.Request(
+            API_URL + path,
+            data=data,
+            method=method,
+            headers={
+                "Accept": "application/vnd.github+json",
+                "Authorization": "Bearer " + self.config.token(),
+                "X-GitHub-Api-Version": "2022-11-28",
+                "User-Agent": "runnerd",
+            },
+            )
+        try:
+            with urllib.request.urlopen(request, timeout=30) as response:
+                payload = response.read()
+                return response.status, json.loads(payload) if payload else None
+        except urllib.error.HTTPError as error:
+            if error.code == 404:
+                return 404, None
+            detail = error.read().decode(errors="replace")
+            raise RuntimeError(f"GitHub {method} {path}: {error.code} {detail}") from error
+
+    def jit_config(self, name: str) -> Tuple[int, str]:
+        """Registers a one-job runner; returns its ID and the encoded configuration run.sh takes."""
+        _, body = self._request(
+            "POST",
+            f"/orgs/{self.config.org}/actions/runners/generate-jitconfig",
+            {
+                "name": name,
+                "runner_group_id": self.config.runner_group_id,
+                "labels": self.config.labels,
+                "work_folder": "_work",
+            },
+        )
+        return body["runner"]["id"], body["encoded_jit_config"]
+
+    def busy(self, runner_id: int) -> Optional[bool]:
+        """Whether the runner is running a job; None when it's no longer registered."""
+        code, body = self._request("GET", f"/orgs/{self.config.org}/actions/runners/{runner_id}")
+        return None if code == 404 else bool(body["busy"])
+
+    def delete(self, runner_id: int) -> None:
+        """Deregisters the runner; a runner GitHub already removed is fine."""
+        self._request("DELETE", f"/orgs/{self.config.org}/actions/runners/{runner_id}")
+
+    def runners(self) -> Iterator[dict]:
+        """The organization's self-hosted runners, page by page."""
+        page = 1
+        while True:
+            _, body = self._request("GET", f"/orgs/{self.config.org}/actions/runners?per_page=100&page={page}")
+            yield from body["runners"]
+            if len(body["runners"]) < 100:
+                return
+            page += 1
+
+
+class Multipass:
+    """The multipass CLI, by its full path."""
+
+    def __init__(self, path: str, recover_slots: Optional[List[str]] = None):
+        self.path = path
+        # The slots whose VMs Multipass.recover turns off; None: no recovery (only Windows has one).
+        self.recover_slots = recover_slots
+        # Windows: the slots are Hyper-V VMs, whose settings runnerd adjusts (see no_save_and_resume).
+        self.hyperv = False
+        # Windows: Hyper-V Dynamic Memory settings in megabytes (Config.dynamic_memory), or None.
+        self.dynamic_memory: Optional[dict] = None
+        self.timeouts_in_a_row = 0
+        # monotonic() counts from boot: 0.0 here would hold off a recovery in the first minutes after one.
+        self.last_recovery: Optional[float] = None
+        self.recovery_lock = threading.Lock()
+        # The runners' multipass exec sessions, which a recovery ends: see recover().
+        self.sessions: List[subprocess.Popen] = []
+        self.sessions_lock = threading.Lock()
+        # RUN_ONCE on the host, with Unix line endings, for multipass transfer. Transferred by a relative name from its
+        # own directory: a Windows path's drive letter would read as an instance name.
+        self.run_once_dir = tempfile.mkdtemp(prefix="runnerd-")
+        with open(os.path.join(self.run_once_dir, "run-once.sh"), "w", encoding="utf-8", newline="\n") as script:
+            script.write(RUN_ONCE)
+
+    def run(
+            self, *args: str, check: bool = True, timeout: int = MULTIPASS_TIMEOUT_SECONDS
+    ) -> subprocess.CompletedProcess:
+        LOG.debug("multipass %s", " ".join(args))
+        try:
+            result = subprocess.run(
+                [self.path, *args], stdin=subprocess.DEVNULL, capture_output=True, text=True, encoding="utf-8",
+                errors="replace", timeout=timeout, check=False, cwd=self.run_once_dir,
+            )
+        except subprocess.TimeoutExpired as error:
+            command = " ".join(args)
+            self.timed_out()
+            raise RuntimeError(f"multipass {command} took over {timeout} s; is multipassd responding?") from error
+        with self.recovery_lock:
+            self.timeouts_in_a_row = 0
+        if check and result.returncode != 0:
+            command = " ".join(args)
+            raise RuntimeError(f"multipass {command} exited {result.returncode}: {result.stderr.strip()}")
+        return result
+
+    def timed_out(self) -> None:
+        """Counts a timed-out command, and recovers multipassd once enough of them come in a row."""
+        with self.recovery_lock:
+            self.timeouts_in_a_row += 1
+            due = (
+                    self.recover_slots is not None
+                    and self.timeouts_in_a_row >= RECOVER_AFTER_TIMEOUTS
+                    and (self.last_recovery is None or time.monotonic() - self.last_recovery >= RECOVER_INTERVAL_SECONDS)
+            )
+            if not due:
+                return
+            self.timeouts_in_a_row = 0
+            self.last_recovery = time.monotonic()
+        self.recover()
+
+    def recover(self) -> None:
+        """
+        Windows: brings multipassd back after it stopped answering.
+
+        Hyper-V moves its Default Switch to a new subnet now and then. The running slots keep their addresses on the
+        old one, multipassd waits for their SSH forever, and every multipass command hangs; restarting the service
+        alone doesn't help, because it starts by waiting for the same slots. So: kill multipassd, turn the slots' VMs
+        off in Hyper-V, start the service again, and wait for it to answer. Each slot then restores and boots its VM,
+        which takes an address on the switch's current subnet. A job running in a slot is lost.
+        """
+        names = ", ".join(f"'{name}'" for name in self.recover_slots)
+        LOG.warning("multipass is not answering: restarting multipassd with the slots' VMs turned off")
+        script = (
+            "Get-Process -Name multipassd -ErrorAction SilentlyContinue | Stop-Process -Force; "
+            f"Get-VM -Name {names} -ErrorAction SilentlyContinue | Where-Object State -ne 'Off' "
+            "| Stop-VM -TurnOff -Force; "
+            "Start-Service -Name Multipass"
+        )
+        result = subprocess.run(
+            [POWERSHELL, "-NoProfile", "-NonInteractive", "-Command", script],
+            stdin=subprocess.DEVNULL, capture_output=True, text=True, errors="replace", timeout=300, check=False,
+        )
+        if result.returncode != 0:
+            LOG.error("recovering multipassd failed (exit %d): %s", result.returncode, result.stderr.strip())
+            return
+        # The runners' VMs are off now, but their multipass exec sessions don't end on their own: each slot would
+        # wait on its session forever and never serve again. Ending them lets every slot deregister its runner,
+        # restore and boot its VM, and register a new one.
+        with self.sessions_lock:
+            sessions, self.sessions = self.sessions, []
+        for session in sessions:
+            if session.poll() is None:
+                session.kill()
+        # Not through run(): a timeout here must not count toward another recovery.
+        deadline = time.monotonic() + 300
+        while time.monotonic() < deadline:
+            try:
+                answer = subprocess.run(
+                    [self.path, "list"], stdin=subprocess.DEVNULL, capture_output=True, text=True, errors="replace",
+                    timeout=30, check=False,
+                )
+                if answer.returncode == 0:
+                    LOG.info("multipassd answers again")
+                    return
+            except subprocess.TimeoutExpired:
+                pass
+            time.sleep(10)
+        LOG.error("multipassd still doesn't answer after the restart")
+
+    def state(self, name: str) -> Optional[str]:
+        """The instance's state (Running, Stopped, ...), or None when there is no such instance."""
+        result = self.run("info", name, "--format", "json", check=False)
+        if result.returncode != 0:
+            return None
+        return json.loads(result.stdout)["info"][name]["state"]
+
+    def launch(self, name: str, config: Config) -> None:
+        # Booting several slots at once can take Multipass well past the 120 s other commands get: wait as long as it
+        # does, and a little more.
+        self.run(
+            "launch", config.image,
+            "--name", name,
+            "--cpus", str(config.cpus),
+            "--memory", config.memory,
+            "--disk", config.disk,
+            "--cloud-init", config.cloud_init,
+            "--timeout", str(LAUNCH_TIMEOUT_SECONDS),
+            timeout=LAUNCH_TIMEOUT_SECONDS + 60,
+        )
+        # launch returns once the instance is up; cloud-init's runcmd may still be running. status --wait exits 2
+        # when cloud-init finished with recoverable errors (a deprecated key, say); the ready marker is what counts.
+        result = self.run("exec", name, "--", "cloud-init", "status", "--wait", check=False, timeout=1800)
+        if result.returncode not in (0, 2):
+            raise RuntimeError(
+                f"cloud-init failed in {name} (exit {result.returncode}); its log: "
+                f"multipass exec {name} -- sudo tail -n 50 /var/log/cloud-init-output.log"
+            )
+        self.check_ready(name)
+
+    def check_ready(self, name: str) -> None:
+        if self.run("exec", name, "--", "test", "-f", READY_MARKER, check=False).returncode != 0:
+            raise RuntimeError(
+                f"{name} has no {READY_MARKER}: base.yaml's setup didn't finish; its log: "
+                f"multipass exec {name} -- sudo tail -n 50 /var/log/cloud-init-output.log"
+            )
+
+    def stop(self, name: str) -> None:
+        if self.state(name) not in (None, "Stopped"):
+            self.run("stop", name, timeout=300)
+
+    def start(self, name: str) -> None:
+        self.run("start", name, timeout=600)
+
+    def snapshot(self, name: str) -> None:
+        self.run("snapshot", name, "--name", SNAPSHOT, timeout=600)
+
+    def configure_hyperv(self, name: str) -> None:
+        """
+        Windows: the slot's Hyper-V settings that Multipass doesn't manage. Set after every restore, because a
+        snapshot can bring back the settings it was taken with; the VM must be off. A failure is logged, not raised:
+        the slot still works.
+
+        - No save and resume. Hyper-V's defaults save a running VM when Windows shuts down and resume it at boot.
+          Slots resumed that way have come back with no network: Hyper-V's Default Switch stopped giving out
+          addresses until the next boot with no VMs to resume. A slot is turned off at shutdown instead and isn't
+          started at boot; runnerd boots it.
+        - Dynamic Memory, when the config asks for it: the slot starts with `startup` and Hyper-V adds memory as the
+          job needs it, up to `maximum`, and takes back what it doesn't use, down to `minimum`.
+        """
+        commands = [f"Set-VM -Name '{name}' -AutomaticStopAction TurnOff -AutomaticStartAction Nothing"]
+        if self.dynamic_memory:
+            memory = self.dynamic_memory
+            commands.append(
+                f"Set-VMMemory -VMName '{name}' -DynamicMemoryEnabled $true -StartupBytes {memory['startup']}MB "
+                f"-MinimumBytes {memory['minimum']}MB -MaximumBytes {memory['maximum']}MB -Buffer {memory['buffer']}"
+            )
+        script = "$ErrorActionPreference = 'Stop'; " + "; ".join(commands)
+        try:
+            result = subprocess.run(
+                [POWERSHELL, "-NoProfile", "-NonInteractive", "-Command", script],
+                stdin=subprocess.DEVNULL, capture_output=True, text=True, errors="replace", timeout=60, check=False,
+            )
+            if result.returncode != 0:
+                LOG.warning("[%s] configuring Hyper-V failed (exit %d): %s", name, result.returncode,
+                            result.stderr.strip())
+        except subprocess.TimeoutExpired:
+            LOG.warning("[%s] configuring Hyper-V took over 60 s", name)
+
+    def restore(self, name: str) -> None:
+        self.run("restore", f"{name}.{SNAPSHOT}", "--destructive", timeout=600)
+
+    def delete(self, name: str) -> None:
+        if self.state(name) is not None:
+            self.run("delete", "--purge", name, timeout=600)
+
+    def runner(self, name: str, jit_config: str) -> subprocess.Popen:
+        """
+        Starts the runner in the slot; the process ends when the runner does. Never logs the JIT configuration.
+
+        The runner doesn't write to this session directly: RUN_ONCE puts its output in a file and follows the file until
+        the runner exits. A process a job leaves behind inherits the file, not the session, so it can't hold the session
+        open after the runner has gone.
+        """
+        # multipass exec on Windows never closes the remote end's standard input, so nothing here relies on it: the
+        # script goes in with multipass transfer, and every multipass command gets an empty standard input.
+        self.run("transfer", "run-once.sh", f"{name}:{RUN_ONCE_PATH}", timeout=60)
+        session = subprocess.Popen(  # pylint: disable=consider-using-with
+            [self.path, "exec", name, "--", "sudo", "-u", "runner", "-H", "bash", RUN_ONCE_PATH, jit_config],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            bufsize=1,
+        )
+        with self.sessions_lock:
+            self.sessions = [running for running in self.sessions if running.poll() is None] + [session]
+        return session
+
+
+def on_ac_power() -> bool:
+    """macOS: whether the Mac draws from AC power. Elsewhere, always True."""
+    if sys.platform != "darwin":
+        return True
+    result = subprocess.run(["/usr/bin/pmset", "-g", "batt"], capture_output=True, text=True, check=False)
+    first_line = result.stdout.splitlines()[0] if result.stdout else ""
+    # "Now drawing from 'AC Power'" or "Now drawing from 'Battery Power'"; a Mac with no battery reports AC.
+    return "Battery Power" not in first_line
+
+
+class Slot(threading.Thread):
+    """One VM serving one job at a time, forever."""
+
+    def __init__(self, name: str, config: Config, multipass: Multipass, github: GitHub, draining: threading.Event):
+        super().__init__(name=name, daemon=True)
+        self.slot = name
+        self.config = config
+        self.multipass = multipass
+        self.github = github
+        self.draining = draining
+        self.lock = threading.Lock()
+        self.runner_id: Optional[int] = None
+        self.process: Optional[subprocess.Popen] = None
+
+    def run(self) -> None:
+        while not self.draining.is_set():
+            try:
+                if self.config.require_ac_power and not on_ac_power():
+                    self.park()
+                    continue
+                self.reset()
+                if self.draining.is_set():
+                    break
+                self.serve_one_job()
+            except Exception:  # pylint: disable=broad-except
+                LOG.exception("[%s] failed; retrying in %d s", self.slot, RETRY_SECONDS)
+                self.draining.wait(RETRY_SECONDS)
+        try:
+            self.multipass.stop(self.slot)
+        except Exception:  # pylint: disable=broad-except
+            LOG.exception("[%s] could not stop", self.slot)
+        LOG.info("[%s] stopped", self.slot)
+
+    def park(self) -> None:
+        """On battery: the slot stays stopped until the Mac is on AC power again."""
+        LOG.info("[%s] on battery: parked", self.slot)
+        self.multipass.stop(self.slot)
+        while not self.draining.is_set() and not on_ac_power():
+            self.draining.wait(POWER_POLL_SECONDS)
+
+    def reset(self) -> None:
+        """Brings the slot back to how base.yaml left it, and boots it."""
+        if self.config.reset == "snapshot":
+            with LIFECYCLE:
+                LOG.info("[%s] restoring the clean snapshot", self.slot)
+                self.multipass.stop(self.slot)
+                self.multipass.restore(self.slot)
+                if self.multipass.hyperv:
+                    self.multipass.configure_hyperv(self.slot)
+                LOG.info("[%s] starting", self.slot)
+                self.multipass.start(self.slot)
+            self.multipass.check_ready(self.slot)
+        else:
+            with LIFECYCLE:
+                LOG.info("[%s] relaunching from %s", self.slot, self.config.cloud_init)
+                self.multipass.delete(self.slot)
+            self.multipass.launch(self.slot, self.config)
+
+    def serve_one_job(self) -> None:
+        runner_name = f"{self.slot}-{uuid.uuid4().hex[:8]}"
+        runner_id, jit_config = self.github.jit_config(runner_name)
+        LOG.info("[%s] registered %s (runner %d): waiting for a job", self.slot, runner_name, runner_id)
+        with self.lock:
+            self.runner_id = runner_id
+        if self.draining.is_set():
+            # Draining began while this runner registered: it never starts.
+            with self.lock:
+                self.runner_id = None
+            self.github.delete(runner_id)
+            return
+        try:
+            process = self.multipass.runner(self.slot, jit_config)
+            with self.lock:
+                self.process = process
+            for line in process.stdout:
+                LOG.info("[%s] %s", self.slot, line.rstrip())
+            returncode = process.wait()
+            LOG.info("[%s] runner %s exited %d", self.slot, runner_name, returncode)
+        finally:
+            with self.lock:
+                self.runner_id, self.process = None, None
+            self.github.delete(runner_id)
+
+    def release_if_idle(self) -> None:
+        """Deregisters the runner if no job has reached it yet, and ends it. A busy one finishes its job."""
+        with self.lock:
+            runner_id, process = self.runner_id, self.process
+        if runner_id is None or self.github.busy(runner_id):
+            return
+        LOG.info("[%s] releasing idle runner %d", self.slot, runner_id)
+        self.github.delete(runner_id)
+        if process is not None and process.poll() is None:
+            process.terminate()
+
+    def kill(self) -> None:
+        with self.lock:
+            process = self.process
+        if process is not None and process.poll() is None:
+            process.terminate()
+
+
+def build(config: Config, multipass: Multipass, force: bool) -> int:
+    """Creates the slots from base.yaml, in parallel, and snapshots each one stopped."""
+    failures: List[str] = []
+
+    def build_one(name: str) -> None:
+        try:
+            if multipass.state(name) is not None:
+                if not force:
+                    LOG.info("[%s] exists; --force rebuilds it", name)
+                    return
+                multipass.delete(name)
+            LOG.info("[%s] launching from %s", name, config.cloud_init)
+            multipass.launch(name, config)
+            multipass.stop(name)
+            if config.reset == "snapshot":
+                multipass.snapshot(name)
+            LOG.info("[%s] built", name)
+        except Exception:  # pylint: disable=broad-except
+            LOG.exception("[%s] build failed", name)
+            failures.append(name)
+
+    threads = [threading.Thread(target=build_one, args=(name,)) for name in config.slot_names()]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    if failures:
+        LOG.error("failed: %s", ", ".join(failures))
+        return 1
+    return 0
+
+
+def remove_leftover_runners(config: Config, github: GitHub) -> None:
+    """
+    Deregisters this host's offline runners (<host>-<slot>-<8 hex>): ones a run that crashed or was killed left behind.
+    """
+    pattern = re.compile(re.escape(config.host) + r"-\d+-[0-9a-f]{8}")
+    for runner in list(github.runners()):
+        if pattern.fullmatch(runner["name"]) and runner["status"] == "offline":
+            LOG.info("removing leftover runner %s (runner %d)", runner["name"], runner["id"])
+            github.delete(runner["id"])
+
+
+def run(config: Config, multipass: Multipass) -> int:
+    github = GitHub(config)
+    if sys.platform == "win32":
+        multipass.recover_slots = config.slot_names()
+        multipass.hyperv = True
+        multipass.dynamic_memory = config.dynamic_memory
+    draining = threading.Event()
+    slots = [Slot(name, config, multipass, github, draining) for name in config.slot_names()]
+
+    def release_idle() -> None:
+        for slot in slots:
+            try:
+                slot.release_if_idle()
+            except Exception:  # pylint: disable=broad-except
+                LOG.exception("[%s] could not release its runner", slot.slot)
+
+    def on_signal(signum, _frame) -> None:
+        if not draining.is_set():
+            LOG.info("signal %d: draining (busy runners finish their job; again to stop now)", signum)
+            draining.set()
+            threading.Thread(target=release_idle, daemon=True).start()
+        else:
+            LOG.info("signal %d: stopping now", signum)
+            for slot in slots:
+                slot.kill()
+
+    signal.signal(signal.SIGINT, on_signal)
+    signal.signal(signal.SIGTERM, on_signal)
+
+    if sys.platform == "darwin":
+        # Keeps the Mac awake on AC power for as long as runnerd runs. A closed lid without an external display
+        # still sleeps it; the slots then lose their jobs, which the workflows rerun.
+        subprocess.Popen(["/usr/bin/caffeinate", "-s", "-w", str(os.getpid())])  # pylint: disable=consider-using-with
+
+    LOG.info("%d slots, labels %s", len(slots), ",".join(config.labels))
+    try:
+        remove_leftover_runners(config, github)
+    except Exception:  # pylint: disable=broad-except
+        # Right after boot the network may not be up yet. The leftovers are only clutter, and GitHub drops offline
+        # runners on its own; the slots retry their own GitHub calls.
+        LOG.exception("could not remove leftover runners; carrying on")
+    for slot in slots:
+        slot.start()
+
+    was_on_ac = True
+    while any(slot.is_alive() for slot in slots):
+        if config.require_ac_power and not draining.is_set():
+            now_on_ac = on_ac_power()
+            if was_on_ac and not now_on_ac:
+                LOG.info("on battery: releasing idle runners")
+                release_idle()
+            was_on_ac = now_on_ac
+        time.sleep(1 if draining.is_set() else POWER_POLL_SECONDS)
+    return 0
+
+
+def status(config: Config, multipass: Multipass) -> int:
+    for name in config.slot_names():
+        print(f"{name:<20} {multipass.state(name) or 'absent'}")
+    return 0
+
+
+def destroy(config: Config, multipass: Multipass) -> int:
+    for name in config.slot_names():
+        multipass.delete(name)
+        LOG.info("[%s] deleted", name)
+    return 0
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("command", choices=["build", "run", "status", "destroy"])
+    parser.add_argument("--config", required=True, help="the host's JSON settings")
+    parser.add_argument("--force", action="store_true", help="build: rebuild slots that exist")
+    parser.add_argument("--debug", action="store_true", help="log every multipass command")
+    parser.add_argument("--log", help="append the log to this file instead of standard output")
+    args = parser.parse_args()
+
+    handler = logging.FileHandler(args.log, encoding="utf-8") if args.log else logging.StreamHandler(sys.stdout)
+    logging.basicConfig(
+        level=logging.DEBUG if args.debug else logging.INFO,
+        format="%(asctime)s %(levelname)s %(message)s",
+        handlers=[handler],
+    )
+    try:
+        config = Config(args.config)
+        multipass = Multipass(config.multipass)
+        if args.command == "build":
+            return build(config, multipass, args.force)
+        if args.command == "run":
+            return run(config, multipass)
+        if args.command == "status":
+            return status(config, multipass)
+        return destroy(config, multipass)
+    except Exception:  # pylint: disable=broad-except
+        # Under the scheduled task there is no console: without this, the traceback goes nowhere.
+        LOG.exception("runnerd %s failed", args.command)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
