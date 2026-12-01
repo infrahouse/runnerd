@@ -287,10 +287,12 @@ with the same commands.
 
 What runnerd does on its own, and logs:
 
-- When the `multipass exec` session to a runner ends, runnerd asks the slot whether the runner still runs before it
-  restores the slot. A session that dropped (multipassd restarting, say) while the job goes on is followed again
-  ("following it again" in the log). Until multipass and GitHub can answer, the slot waits and asks again every
-  minute; it never restores a slot on a guess.
+- When the `multipass exec` session to a runner ends, runnerd asks the slot whether the runner still runs (whether a
+  process runs `actions-runner/run.sh` in it) before it restores the slot. A session that dropped (multipassd
+  restarting, say) while the job goes on is followed again ("following it again" in the log). Until multipass can
+  answer, the slot waits and asks again every minute; it never restores a slot on a guess, nor because GitHub no
+  longer lists the runner. After a multipassd recovery on Windows, only the slots whose VMs Hyper-V reports off take
+  their runners for gone.
 - A slot that multipass reports Unknown, Suspended or Starting, as a multipassd recovery on Windows can leave it, or
   one that doesn't stop gracefully, is forced off (`multipass stop --force`, Multipass 1.14 or later) before it's
   restored. `build` never forces: the clean snapshot must come from a clean shutdown.

@@ -936,7 +936,7 @@ class Slot(threading.Thread):
             process.terminate()
 
     def kill(self) -> None:
-        """Stops now: ends the runner's session, failing its job, and the slot stops waiting on the runner."""
+        """Stops now: ends the runner's session (not the runner in the slot), and the slot stops waiting on it."""
         self.killed.set()
         with self.lock:
             process = self.process
