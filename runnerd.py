@@ -249,7 +249,7 @@ class GitHub:
         return body["runner"]["id"], body["encoded_jit_config"]
 
     def busy(self, runner_id: int) -> Optional[bool]:
-        """Whether the runner is running a job; None when it's no longer registered."""
+        """Whether the runner is running a job; None when GitHub doesn't know it (404): gone, or hidden from us."""
         code, body = self._request("GET", f"/orgs/{self.config.org}/actions/runners/{runner_id}")
         return None if code == 404 else bool(body["busy"])
 
@@ -773,6 +773,8 @@ class Slot(threading.Thread):
         self.lock = threading.Lock()
         self.runner_id: Optional[int] = None
         self.process: Optional[subprocess.Popen] = None
+        # Set by release_if_idle() once it has deregistered runner_id: the slot stops following that runner.
+        self.released = False
         # Set by kill(), the second stop signal: the slot stops waiting on its runner.
         self.killed = threading.Event()
 
@@ -832,7 +834,7 @@ class Slot(threading.Thread):
         runner_id, jit_config = self.github.jit_config(runner_name)
         LOG.info("[%s] registered %s (runner %d): waiting for a job", self.slot, runner_name, runner_id)
         with self.lock:
-            self.runner_id = runner_id
+            self.runner_id, self.released = runner_id, False
         if self.draining.is_set():
             # Draining began while this runner registered: it never starts.
             with self.lock:
@@ -855,13 +857,22 @@ class Slot(threading.Thread):
             self.github.delete(runner_id)
 
     def release_if_idle(self) -> None:
-        """Deregisters the runner if no job has reached it yet, and ends it. A busy one finishes its job."""
+        """
+        Deregisters the runner if GitHub says no job has reached it yet, and ends it. A busy one finishes its job, and
+        so does one GitHub doesn't know (404): that can be a token that can't see it, not a runner that's gone.
+        """
         with self.lock:
-            runner_id, process = self.runner_id, self.process
-        if runner_id is None or self.github.busy(runner_id):
+            runner_id = self.runner_id
+        if runner_id is None or self.github.busy(runner_id) is not False:
             return
         LOG.info("[%s] releasing idle runner %d", self.slot, runner_id)
         self.github.delete(runner_id)
+        with self.lock:
+            if self.runner_id != runner_id:
+                # The runner exited, and the slot moved on, while GitHub answered.
+                return
+            self.released = True
+            process = self.process
         if process is not None and process.poll() is None:
             process.terminate()
 
@@ -892,14 +903,18 @@ class Slot(threading.Thread):
         After a session to the runner ended: whether the runner still runs, so that the slot follows it again instead
         of restoring the slot under its job. A dropped multipass exec session ends while the runner goes on.
 
-        Asks until it gets an answer, every RETRY_SECONDS: restoring the slot on a guess could end a running job.
+        Only the slot itself is asked, not GitHub: GitHub answers 404 for a runner the token can't see, too. Asks
+        until it gets an answer, every RETRY_SECONDS: restoring the slot on a guess could end a running job.
 
-        :param runner_id: the runner's ID at GitHub.
+        :param runner_id: the runner's ID at GitHub, for the log.
         :param recoveries: Multipass.recoveries when the runner started.
-        :return: True while the runner runs and is still registered; False once it has exited, was released
-            (deregistered by release_if_idle), or went with the VM in a recovery, and when kill() stops the slot.
+        :return: True while the runner runs; False once it has exited, was released (release_if_idle()), or went
+            with the VM, which a recovery turned off or which is stopped or gone, and when kill() stops the slot.
         """
         while not self.killed.is_set():
+            with self.lock:
+                if self.released:
+                    return False
             if self.multipass.recoveries != recoveries:
                 return False
             try:
@@ -908,10 +923,8 @@ class Slot(threading.Thread):
                     return False
                 if state != "Running":
                     raise MultipassError(f"{self.slot} is {state}")
-                if not self.multipass.runner_alive(self.slot):
-                    return False
-                return self.github.busy(runner_id) is not None
-            except (MultipassError, GitHubError) as error:
+                return self.multipass.runner_alive(self.slot)
+            except MultipassError as error:
                 LOG.warning(
                     "[%s] can't tell whether runner %d still runs (%s): asking again in %d s",
                     self.slot,

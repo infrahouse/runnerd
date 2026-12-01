@@ -10,7 +10,7 @@ from typing import Iterator, List, Optional
 import pytest
 
 import runnerd
-from runnerd import RUNNER_SCRIPT, GitHubError, Multipass, MultipassError, Slot
+from runnerd import RUNNER_SCRIPT, Multipass, MultipassError, Slot
 
 
 class FakeProcess:
@@ -70,19 +70,20 @@ class FakeMultipass:
 
 
 class FakeGitHub:
-    """The GitHub methods serve_one_job() calls: runner 7, registered (busy) as long as busy says."""
+    """The GitHub methods a slot calls: runner 7, whose busy answer is busy."""
 
-    def __init__(self, events: list, busy: list = (True,)) -> None:
+    def __init__(self, events: list, busy: object = True) -> None:
         self.events = events
-        self.busy_answers = list(busy)
+        self.busy_answer = busy
 
     def jit_config(self, _name):
         """Runner 7's configuration."""
         return 7, "encoded-jit-config"
 
     def busy(self, _runner_id):
-        """The next answer in busy; the last one repeats."""
-        return next_answer(self.busy_answers if len(self.busy_answers) > 1 else list(self.busy_answers))
+        """Records the question, and answers busy."""
+        self.events.append("busy?")
+        return self.busy_answer
 
     def delete(self, _runner_id):
         """Records the deregistration."""
@@ -133,10 +134,47 @@ def test_dropped_session_is_followed_until_the_runner_exits(caplog):
 
 
 def test_released_runner_is_not_followed():
-    """A runner that still runs but was deregistered (released while idle) isn't followed."""
+    """A runner the slot released while it was idle isn't followed, though it may still run; the slot isn't asked."""
     events: list = []
-    make_slot(FakeMultipass(events, alive=[True]), FakeGitHub(events, busy=[None])).serve_one_job()
-    assert events == ["runner", "alive?", "delete"]
+    multipass = FakeMultipass(events, alive=[True])
+    slot = make_slot(multipass, FakeGitHub(events, busy=False))
+    started = multipass.runner
+
+    def runner_then_release(name, jit_config):
+        session = started(name, jit_config)
+        slot.release_if_idle()
+        return session
+
+    multipass.runner = runner_then_release
+    slot.serve_one_job()
+    assert events == ["runner", "busy?", "delete", "delete"]
+
+
+def test_runner_github_doesnt_know_is_followed():
+    """
+    A runner that still runs is followed whatever GitHub says: a 404 can be a token that can't see it. Only the slot
+    is asked.
+    """
+    events: list = []
+    make_slot(FakeMultipass(events, alive=[True, False]), FakeGitHub(events, busy=None)).serve_one_job()
+    assert events == ["runner", "alive?", "follow", "alive?", "delete"]
+
+
+@pytest.mark.parametrize("busy, released", [(False, True), (True, False), (None, False)])
+def test_release_if_idle(busy, released):
+    """
+    Only a runner GitHub says is idle is released: not a busy one, nor one GitHub doesn't know (404), which may be
+    running a job the token can't see.
+    """
+    events: list = []
+    slot = make_slot(FakeMultipass(events, alive=[]), FakeGitHub(events, busy=busy))
+    session = FakeProcess([], 0)
+    session.poll = lambda: None
+    session.terminate = lambda: events.append("terminate")
+    slot.runner_id, slot.process = 7, session
+    slot.release_if_idle()
+    assert slot.released is released
+    assert events == (["busy?", "delete", "terminate"] if released else ["busy?"])
 
 
 def test_stopped_vm_means_the_runner_is_gone():
@@ -147,19 +185,19 @@ def test_stopped_vm_means_the_runner_is_gone():
 
 
 @pytest.mark.parametrize(
-    "states, alive, busy",
+    "states, alive",
     [
-        ([MultipassError("list timed out")], [False], [True]),
-        (["Unknown"], [False], [True]),
-        ([], [MultipassError("exec failed"), False], [True]),
-        ([], [True, False], [GitHubError("no network"), True]),
+        ([MultipassError("list timed out")], [False]),
+        (["Unknown"], [False]),
+        ([], [MultipassError("exec failed"), False]),
     ],
 )
-def test_asks_again_until_it_can_tell(caplog, states, alive, busy):
-    """When multipass or GitHub can't tell whether the runner still runs, the slot asks again; it never guesses."""
+def test_asks_again_until_it_can_tell(caplog, states, alive):
+    """When multipass can't tell whether the runner still runs, the slot asks again; it never guesses."""
     events: list = []
-    make_slot(FakeMultipass(events, alive=alive, states=states), FakeGitHub(events, busy=busy)).serve_one_job()
+    make_slot(FakeMultipass(events, alive=alive, states=states), FakeGitHub(events)).serve_one_job()
     assert events[-1] == "delete"
+    assert "busy?" not in events
     assert "can't tell whether runner 7 still runs" in caplog.text
 
 
