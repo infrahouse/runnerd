@@ -28,7 +28,29 @@ def test_state_when_multipass_fails(cli):
         Multipass("multipass").state("mac-1")
 
 
-@pytest.mark.parametrize("stdout", ["", "not json", json.dumps({"errors": []}), json.dumps({"list": [{"name": "x"}]})])
+@pytest.mark.parametrize(
+    "listing",
+    [
+        {"errors": []},
+        {"list": {}},
+        {"list": "mac-1"},
+        {"list": [{"name": "x"}]},
+        {"list": [{"name": "mac-1", "state": None}]},
+        {"list": [{"name": None, "state": "Running"}]},
+        {"list": [{"name": "mac-2", "state": "Running"}, "mac-1"]},
+    ],
+)
+def test_state_when_list_is_malformed(cli, listing):
+    """
+    JSON that isn't a list of instances, each with a name and a state, is a MultipassError: a slot it doesn't name, or
+    names without a state, may well exist.
+    """
+    cli.list_stdout = json.dumps(listing)
+    with pytest.raises(MultipassError, match="printed something unexpected"):
+        Multipass("multipass").state("mac-1")
+
+
+@pytest.mark.parametrize("stdout", ["", "not json", "[]"])
 def test_state_when_list_prints_something_else(cli, stdout):
     """Output that isn't multipass list's JSON is a MultipassError, not a missing instance."""
     cli.list_stdout = stdout

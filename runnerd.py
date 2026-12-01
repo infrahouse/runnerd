@@ -432,13 +432,24 @@ class Multipass:
         didn't answer, and runnerd must not take the one for the other. list fails only in the second case.
 
         :return: the state (Running, Stopped, Unknown, ...) of each instance there is.
-        :raises MultipassError: when multipass fails, times out, or prints something that isn't its JSON list.
+        :raises MultipassError: when multipass fails, times out, or prints something that isn't its JSON list: an
+            instance missing from a list runnerd can't fully read may well exist.
         """
         result = self.run("list", "--format", "json")
         try:
-            return {instance["name"]: instance["state"] for instance in json.loads(result.stdout)["list"]}
+            instances = json.loads(result.stdout)["list"]
         except (ValueError, KeyError, TypeError) as error:
             raise MultipassError(f"multipass list --format json printed something unexpected: {error!r}") from error
+        if not isinstance(instances, list) or not all(
+            isinstance(instance, dict)
+            and isinstance(instance.get("name"), str)
+            and isinstance(instance.get("state"), str)
+            for instance in instances
+        ):
+            raise MultipassError(
+                f"multipass list --format json printed something unexpected: {result.stdout.strip()[:200]!r}"
+            )
+        return {instance["name"]: instance["state"] for instance in instances}
 
     def state(self, name: str) -> Optional[str]:
         """
