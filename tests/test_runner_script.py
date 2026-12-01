@@ -5,6 +5,7 @@ POSIX only: on Windows these are skipped. The script runs in the slots, never on
 """
 
 import os
+import pathlib
 import subprocess
 import sys
 from typing import Iterator, Optional
@@ -122,22 +123,29 @@ def test_script_alive_when_pgrep_fails(tmp_path, stand_in_runner):
     assert "pgrep exited 3" in result.stderr
 
 
-def stand_in_run_sh(tmp_path) -> None:
-    """A run.sh that says it started, with its arguments, and exits: the runner, as the run mode starts it."""
+@pytest.fixture(name="run_sh_that_exits")
+def fixture_run_sh_that_exits(tmp_path: pathlib.Path) -> None:
+    """
+    tmp_path/actions-runner/run.sh, which says it started, with its arguments, and exits: the runner, as the script's
+    run mode starts it.
+
+    :param tmp_path: the runner user's home, as run_script sets it.
+    """
     (tmp_path / "actions-runner").mkdir()
     (tmp_path / "actions-runner" / "run.sh").write_text('echo "started with $*"\n', encoding="utf-8")
 
 
+@pytest.mark.usefixtures("run_sh_that_exits")
 def test_script_runs_the_runner_in_the_boot_runnerd_read(tmp_path):
     """
     run starts the runner with the JIT configuration, and follows its output until it exits, when the slot is still in
     the boot whose ID runnerd read before it sent the script.
     """
-    stand_in_run_sh(tmp_path)
     result = run_script(tmp_path, "run", "encoded-jit-config", BOOT_ID)
     assert (result.returncode, result.stdout) == (0, "started with --jitconfig encoded-jit-config\n")
 
 
+@pytest.mark.usefixtures("run_sh_that_exits")
 @pytest.mark.parametrize("boot_id", ["8d3e0a51-7c2b-4f69-b1e4-0a9c3d5e7f12", "", None])
 def test_script_doesnt_run_the_runner_in_another_boot(tmp_path, boot_id):
     """
@@ -145,16 +153,15 @@ def test_script_doesnt_run_the_runner_in_another_boot(tmp_path, boot_id):
     runnerd takes a slot that has booted since the runner started for one whose runner is gone (see
     Multipass.runner_alive), so a runner must never run in a later boot.
     """
-    stand_in_run_sh(tmp_path)
     result = run_script(tmp_path, "run", "encoded-jit-config", *([] if boot_id is None else [boot_id]))
     assert (result.returncode, result.stdout) == (3, "")
     assert "not starting the runner" in result.stderr
     assert not (tmp_path / "runner.log").exists()
 
 
+@pytest.mark.usefixtures("run_sh_that_exits")
 def test_script_doesnt_run_the_runner_without_a_boot_id_to_read(tmp_path):
     """A slot whose boot ID can't be read doesn't start the runner either: it isn't the boot runnerd read."""
-    stand_in_run_sh(tmp_path)
     (tmp_path / "boot_id").mkdir()
     result = run_script(tmp_path, "run", "encoded-jit-config", BOOT_ID)
     assert (result.returncode, result.stdout) == (3, "")

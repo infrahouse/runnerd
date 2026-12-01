@@ -15,6 +15,7 @@ from types import SimpleNamespace
 from typing import Callable, Iterator, List, Optional, Tuple
 
 import pytest
+from conftest import FakeMultipassCLI
 
 import runnerd
 from runnerd import BOOT_ID_PATH, RUNNER_SCRIPT_PATH, Multipass, MultipassError, Slot
@@ -24,7 +25,10 @@ BOOT_BEFORE = "0f6c1b7e-3a52-4d8e-9a1c-5b7d2e4f6a80"
 BOOT_AFTER = "8d3e0a51-7c2b-4f69-b1e4-0a9c3d5e7f12"
 ALIVE = ["sudo", "-u", "runner", "-H", "bash", RUNNER_SCRIPT_PATH, "alive"]
 
+# A multipass command's exit code, standard output and standard error; and a FakeMultipassCLI handler, which answers
+# a command from its arguments.
 Answer = Tuple[int, str, str]
+Handler = Callable[[List[str]], Answer]
 
 
 class FakeVM:
@@ -38,10 +42,6 @@ class FakeVM:
         self.script = False
         self.runner = False
         self.calls: List[str] = []
-
-    def reboot(self) -> None:
-        """The VM boots again: a new boot ID, an empty /tmp, and no runner."""
-        self.boot_id, self.script, self.runner = BOOT_AFTER, False, False
 
     def exec(self, args: List[str]) -> Answer:
         """
@@ -60,6 +60,10 @@ class FakeVM:
                 return 127, "", f"bash: {RUNNER_SCRIPT_PATH}: No such file or directory"
             return 0, "alive\n" if self.runner else "gone\n", ""
         raise AssertionError(f"runnerd ran {command} in the slot")
+
+    def reboot(self) -> None:
+        """The VM boots again: a new boot ID, an empty /tmp, and no runner."""
+        self.boot_id, self.script, self.runner = BOOT_AFTER, False, False
 
     def transfer(self, args: List[str]) -> Answer:
         """
@@ -83,22 +87,28 @@ class FakeSession:
         self.ended = False
         self.killed = False
 
-    def poll(self) -> Optional[int]:
-        """Running until waited for."""
-        return self.returncode if self.ended else None
-
-    def wait(self) -> int:
-        """The session's exit code."""
-        self.ended = True
-        return self.returncode
-
     def kill(self) -> None:
         """Records the kill, as recover() ends the session."""
         self.killed = True
 
+    def poll(self) -> Optional[int]:
+        """
+        :return: None, running, until waited for; the exit code after.
+        """
+        return self.returncode if self.ended else None
+
     def terminate(self) -> None:
         """Records the end, as kill() ends the session."""
         self.killed = True
+
+    def wait(self) -> int:
+        """
+        Ends the session.
+
+        :return: its exit code.
+        """
+        self.ended = True
+        return self.returncode
 
 
 class FakeSessions:  # pylint: disable=too-few-public-methods
@@ -113,7 +123,14 @@ class FakeSessions:  # pylint: disable=too-few-public-methods
         self.sessions = sessions
         self.argvs: List[List[str]] = []
 
-    def __call__(self, argv: List[str], **_kwargs) -> FakeSession:
+    def __call__(self, argv: List[str], **_kwargs: object) -> FakeSession:
+        """
+        subprocess.Popen.
+
+        :param argv: the session's command: multipass exec, the script, its mode and the mode's arguments.
+        :param _kwargs: Popen's options, which don't change the answer.
+        :return: the session.
+        """
         self.argvs.append(argv)
         mode = argv[argv.index(RUNNER_SCRIPT_PATH) + 1]
         self.vm.calls.append(mode)
@@ -138,84 +155,235 @@ class FakeGitHub:
         self.next_id = 7604
         self.events: List[str] = []
 
+    def busy(self, _runner_id: int) -> bool:
+        """
+        :param _runner_id: the runner.
+        :return: True, busy: the slot never releases it.
+        """
+        return True
+
+    def delete(self, runner_id: int) -> bool:
+        """
+        Records the deregistration.
+
+        :param runner_id: the runner.
+        :return: True, deleted.
+        """
+        self.events.append(f"delete {runner_id}")
+        return True
+
     def jit_config(self, _name: str) -> Tuple[int, str]:
-        """Registers the next runner."""
+        """
+        Registers the next runner, and records it.
+
+        :param _name: the runner's name.
+        :return: its ID and its JIT configuration.
+        """
         runner_id, self.next_id = self.next_id, self.next_id + 1
         self.events.append(f"register {runner_id}")
         if runner_id == self.then_drain:
             self.draining.set()
         return runner_id, "encoded-jit-config"
 
-    def busy(self, _runner_id: int) -> bool:
-        """Busy: never released."""
-        return True
 
-    def delete(self, runner_id: int) -> bool:
-        """Records the deregistration."""
-        self.events.append(f"delete {runner_id}")
-        return True
+class Answers:
+    """Answers to multipass commands, for FakeMultipassCLI.handlers."""
+
+    @staticmethod
+    def at_first(times: int, first: Handler, then: Handler) -> Handler:
+        """
+        A handler that answers as one handler the first few times, and as another after.
+
+        :param times: how many calls get first's answer.
+        :param first: the handler of the first calls.
+        :param then: the handler of every call after.
+        :return: the handler.
+        """
+        left = [times]
+
+        def handle(args: List[str]) -> Answer:
+            """
+            :param args: the command's arguments.
+            :return: first's answer while it has calls left, then's after.
+            """
+            if left[0]:
+                left[0] -= 1
+                return first(args)
+            return then(args)
+
+        return handle
+
+    @staticmethod
+    def hangs(args: List[str]) -> Answer:
+        """
+        A multipass command that times out, as one does when multipassd doesn't answer.
+
+        :param args: the command's arguments.
+        :raises subprocess.TimeoutExpired: always.
+        """
+        raise subprocess.TimeoutExpired(["multipass", *args], 120)
+
+    @staticmethod
+    def listing(state: str) -> Answer:
+        """
+        multipass list --format json's answer, with the slot in a state.
+
+        :param state: the slot's state.
+        :return: the answer.
+        """
+        return 0, json.dumps({"list": [{"name": SLOT, "state": state, "ipv4": [], "release": "24.04 LTS"}]}), ""
 
 
-def listing(state: str) -> Answer:
+class Obstacles:
     """
-    :param state: the slot's state.
-    :return: multipass list --format json's answer, with the slot in that state.
+    What keeps a slot from asking its VM whether the runner still runs, set up on the fake multipass and its VM once the
+    runner has started.
     """
-    return 0, json.dumps({"list": [{"name": SLOT, "state": state, "ipv4": [], "release": "24.04 LTS"}]}), ""
+
+    @staticmethod
+    def cant_read_the_boot_id(cli: FakeMultipassCLI, vm: FakeVM) -> None:
+        """
+        The VM has booted again, but multipass exec answers with something other than a boot ID.
+
+        :param cli: the fake multipass.
+        :param vm: its VM.
+        """
+        vm.reboot()
+        cli.handlers["exec"] = lambda args: (0, "", "")
+
+    @staticmethod
+    def exec_fails(cli: FakeMultipassCLI, vm: FakeVM) -> None:
+        """
+        The VM has booted again, but multipass exec fails.
+
+        :param cli: the fake multipass.
+        :param vm: its VM.
+        """
+        vm.reboot()
+        cli.failures["exec"] = (2, "exec failed: ssh connection failed")
+
+    @staticmethod
+    def exec_fails_twice(cli: FakeMultipassCLI, vm: FakeVM) -> None:
+        """
+        multipass exec fails twice, then works.
+
+        :param cli: the fake multipass.
+        :param vm: its VM.
+        """
+        cli.handlers["exec"] = Answers.at_first(
+            2, lambda args: (255, "", "exec failed: ssh connection failed"), vm.exec
+        )
+
+    @staticmethod
+    def list_hangs(cli: FakeMultipassCLI, _vm: FakeVM) -> None:
+        """
+        multipass list times out twice, as it does when multipassd doesn't answer, then says the VM is Running.
+
+        :param cli: the fake multipass.
+        :param _vm: its VM, unchanged.
+        """
+        cli.handlers["list"] = Answers.at_first(2, Answers.hangs, lambda args: Answers.listing("Running"))
+
+    @staticmethod
+    def multipassd_doesnt_answer(cli: FakeMultipassCLI, vm: FakeVM) -> None:
+        """
+        The VM has booted again, but multipass exec times out.
+
+        :param cli: the fake multipass.
+        :param vm: its VM.
+        """
+        vm.reboot()
+        cli.hanging.add("exec")
+
+    @staticmethod
+    def pgrep_fails(cli: FakeMultipassCLI, vm: FakeVM) -> None:
+        """
+        The same boot, but pgrep fails in the script's alive mode: it exits 1, and says nothing on standard output.
+
+        :param cli: the fake multipass.
+        :param vm: its VM.
+        """
+        exec_in_vm = vm.exec
+        cli.handlers["exec"] = lambda args: (1, "", "pgrep exited 3") if args[-1] == "alive" else exec_in_vm(args)
+
+    @staticmethod
+    def script_removed(_cli: FakeMultipassCLI, vm: FakeVM) -> None:
+        """
+        The same boot, but something other than a boot removed the script (a job can, with sudo).
+
+        :param _cli: the fake multipass, unchanged.
+        :param vm: its VM.
+        """
+        vm.script = False
+
+    @staticmethod
+    def starting(cli: FakeMultipassCLI, _vm: FakeVM) -> None:
+        """
+        multipass says the VM is Starting twice, then Running.
+
+        :param cli: the fake multipass.
+        :param _vm: its VM, unchanged.
+        """
+        cli.handlers["list"] = Answers.at_first(
+            2, lambda args: Answers.listing("Starting"), lambda args: Answers.listing("Running")
+        )
+
+    @staticmethod
+    def unknown(cli: FakeMultipassCLI, _vm: FakeVM) -> None:
+        """
+        multipass says the VM is Unknown twice, as a recovery can leave it, then Running.
+
+        :param cli: the fake multipass.
+        :param _vm: its VM, unchanged.
+        """
+        cli.handlers["list"] = Answers.at_first(
+            2, lambda args: Answers.listing("Unknown"), lambda args: Answers.listing("Running")
+        )
 
 
-def at_first(times: int, first: Callable[[List[str]], Answer], then: Callable[[List[str]], Answer]):
-    """
-    :param times: how many calls get the first answer.
-    :param first: the first answer's handler.
-    :param then: the handler of every call after.
-    :return: a FakeMultipassCLI handler.
-    """
-    left = [times]
+class Slots:
+    """Slots on the fakes, and how a test runs them."""
 
-    def handle(args: List[str]) -> Answer:
-        if left[0]:
-            left[0] -= 1
-            return first(args)
-        return then(args)
+    @staticmethod
+    def finishes(target: Callable[[], None], slot: Slot) -> bool:
+        """
+        Runs target in a thread for up to 5 s. A slot that is still waiting by then is killed, so that the test ends.
 
-    return handle
-
-
-def hangs(args: List[str]) -> Answer:
-    """A multipass command that times out, as one does when multipassd doesn't answer."""
-    raise subprocess.TimeoutExpired(["multipass", *args], 120)
-
-
-def make_slot(multipass: Multipass, github: FakeGitHub) -> Slot:
-    """A slot named SLOT on the fakes; its reset() only records itself, in github.events."""
-    slot = Slot(SLOT, SimpleNamespace(require_ac_power=False), multipass, github, github.draining)
-    slot.reset = lambda: github.events.append("reset")
-    return slot
-
-
-def finishes(target: Callable[[], None], slot: Slot) -> bool:
-    """
-    Runs target in a thread for up to 5 s; a slot that is still waiting by then is killed, so the test ends.
-
-    :return: whether target finished on its own.
-    """
-    thread = threading.Thread(target=target, daemon=True)
-    thread.start()
-    thread.join(5)
-    finished = not thread.is_alive()
-    if not finished:
-        slot.kill()
+        :param target: what to run: the slot's run() or serve_one_job().
+        :param slot: the slot, to kill.
+        :return: whether target finished on its own.
+        """
+        thread = threading.Thread(target=target, daemon=True)
+        thread.start()
         thread.join(5)
-    return finished
+        finished = not thread.is_alive()
+        if not finished:
+            slot.kill()
+            thread.join(5)
+        return finished
+
+    @staticmethod
+    def make(multipass: Multipass, github: FakeGitHub) -> Slot:
+        """
+        A slot named SLOT on the fakes, draining with github's draining. Its reset() only records itself.
+
+        :param multipass: the slot's Multipass.
+        :param github: the fake GitHub, whose events get the slot's resets.
+        :return: the slot.
+        """
+        slot = Slot(SLOT, SimpleNamespace(require_ac_power=False), multipass, github, github.draining)
+        slot.reset = lambda: github.events.append("reset")
+        return slot
 
 
 @pytest.fixture(name="vm")
-def fixture_vm(cli, monkeypatch) -> FakeVM:
+def fixture_vm(cli: FakeMultipassCLI, monkeypatch: pytest.MonkeyPatch) -> FakeVM:
     """
     A FakeVM behind the fake multipass's exec and transfer, its instance Running; and a slot that asks again after
     0.05 s instead of a minute.
 
+    :param cli: the fake multipass.
+    :param monkeypatch: for RETRY_SECONDS.
     :return: the VM.
     """
     monkeypatch.setattr(runnerd, "RETRY_SECONDS", 0.05)
@@ -234,6 +402,10 @@ def test_recovery_while_a_runner_waits_restores_the_slot(cli, vm, monkeypatch, c
     caplog.set_level(logging.INFO, logger="runnerd")
 
     def powershell(script: str) -> subprocess.CompletedProcess:
+        """
+        :param script: a PowerShell script of the recovery's.
+        :return: its answer; Stop-VM's says the VM is off, and the VM has booted again by the time the slot asks.
+        """
         if "Stop-VM" in script:
             # Turned off; by the time the slot asks, something has booted it again.
             vm.reboot()
@@ -245,14 +417,17 @@ def test_recovery_while_a_runner_waits_restores_the_slot(cli, vm, monkeypatch, c
     multipass.hyperv = True
 
     def waits_for_a_job() -> Iterator[str]:
+        """
+        :return: the runner's session's output, read while the runner waits for a job and a recovery ends the session.
+        """
         yield "Listening for Jobs\n"
         multipass.recover()
 
     sessions = FakeSessions(vm, run=lambda: FakeSession(waits_for_a_job(), 255))
     monkeypatch.setattr(runnerd.subprocess, "Popen", sessions)
     github = FakeGitHub(threading.Event())
-    slot = make_slot(multipass, github)
-    assert finishes(slot.run, slot), "the slot waits for an answer about a runner that can't be there"
+    slot = Slots.make(multipass, github)
+    assert Slots.finishes(slot.run, slot), "the slot waits for an answer about a runner that can't be there"
     assert vm.calls == ["boot ID?", "transfer", "run", "boot ID?"]
     assert github.events == ["reset", "register 7604", "delete 7604", "reset", "register 7605", "delete 7605"]
     assert slot.ended_cleanly
@@ -300,6 +475,10 @@ def test_slot_that_boots_as_the_runner_starts_runs_none(cli, vm, monkeypatch, bo
     monkeypatch.setattr(runnerd.subprocess, "Popen", FakeSessions(vm))
 
     def transfer(args: List[str]) -> Answer:
+        """
+        :param args: transfer's arguments.
+        :return: the VM's answer to the transfer, with the VM booting before or after it.
+        """
         if boot == "before the transfer":
             vm.reboot()
         answer = vm.transfer(args)
@@ -327,43 +506,14 @@ def test_runner_doesnt_start_without_a_boot_id(cli, vm, monkeypatch, answer):
     assert not sessions.argvs
 
 
-def cant_read_the_boot_id(cli, vm: FakeVM) -> None:
-    """The VM has booted again, but multipass exec answers with something other than a boot ID."""
-    vm.reboot()
-    cli.handlers["exec"] = lambda args: (0, "", "")
-
-
-def multipassd_doesnt_answer(cli, vm: FakeVM) -> None:
-    """The VM has booted again, but multipass exec times out."""
-    vm.reboot()
-    cli.hanging.add("exec")
-
-
-def exec_fails(cli, vm: FakeVM) -> None:
-    """The VM has booted again, but multipass exec fails."""
-    vm.reboot()
-    cli.failures["exec"] = (2, "exec failed: ssh connection failed")
-
-
-def pgrep_fails(cli, vm: FakeVM) -> None:
-    """The same boot, but pgrep fails in the script's alive mode: it exits 1, and says nothing on standard output."""
-    exec_in_vm = vm.exec
-    cli.handlers["exec"] = lambda args: (1, "", "pgrep exited 3") if args[-1] == "alive" else exec_in_vm(args)
-
-
-def script_removed(_cli, vm: FakeVM) -> None:
-    """The same boot, but something other than a boot removed the script (a job can, with sudo)."""
-    vm.script = False
-
-
 @pytest.mark.parametrize(
     "obstacle, error",
     [
-        (cant_read_the_boot_id, "boot ID"),
-        (multipassd_doesnt_answer, "took over"),
-        (exec_fails, "ssh connection failed"),
-        (pgrep_fails, "pgrep exited 3"),
-        (script_removed, "exited 127"),
+        (Obstacles.cant_read_the_boot_id, "boot ID"),
+        (Obstacles.multipassd_doesnt_answer, "took over"),
+        (Obstacles.exec_fails, "ssh connection failed"),
+        (Obstacles.pgrep_fails, "pgrep exited 3"),
+        (Obstacles.script_removed, "exited 127"),
     ],
 )
 def test_runner_alive_doesnt_guess(cli, vm, monkeypatch, obstacle, error):
@@ -379,27 +529,9 @@ def test_runner_alive_doesnt_guess(cli, vm, monkeypatch, obstacle, error):
         multipass.runner_alive(SLOT)
 
 
-def unknown(cli, _vm: FakeVM) -> None:
-    """multipass says the VM is Unknown, as a recovery can leave it, and Hyper-V that it's Running."""
-    cli.handlers["list"] = at_first(2, lambda args: listing("Unknown"), lambda args: listing("Running"))
-
-
-def starting(cli, _vm: FakeVM) -> None:
-    """multipass says the VM is Starting, and Hyper-V that it's Running."""
-    cli.handlers["list"] = at_first(2, lambda args: listing("Starting"), lambda args: listing("Running"))
-
-
-def list_hangs(cli, _vm: FakeVM) -> None:
-    """multipass list times out, as it does when multipassd doesn't answer, and Hyper-V says the VM is Running."""
-    cli.handlers["list"] = at_first(2, hangs, lambda args: listing("Running"))
-
-
-def exec_fails_twice(cli, vm: FakeVM) -> None:
-    """multipass exec fails, then works."""
-    cli.handlers["exec"] = at_first(2, lambda args: (255, "", "exec failed: ssh connection failed"), vm.exec)
-
-
-@pytest.mark.parametrize("obstacle", [unknown, starting, list_hangs, exec_fails_twice])
+@pytest.mark.parametrize(
+    "obstacle", [Obstacles.unknown, Obstacles.starting, Obstacles.list_hangs, Obstacles.exec_fails_twice]
+)
 def test_slot_waits_until_it_can_ask(cli, vm, monkeypatch, caplog, obstacle):
     """
     The VM has booted since the runner started, but the slot can't ask it yet: it waits and asks again, without
@@ -410,14 +542,17 @@ def test_slot_waits_until_it_can_ask(cli, vm, monkeypatch, caplog, obstacle):
     multipass.hyperv = True
 
     def recovered() -> Iterator[str]:
+        """
+        :return: the runner's session's output, read while the VM boots again and the obstacle comes up.
+        """
         yield "Listening for Jobs\n"
         vm.reboot()
         obstacle(cli, vm)
 
     monkeypatch.setattr(runnerd.subprocess, "Popen", FakeSessions(vm, run=lambda: FakeSession(recovered(), 255)))
     github = FakeGitHub(threading.Event(), then_drain=None)
-    slot = make_slot(multipass, github)
-    assert finishes(slot.serve_one_job, slot)
+    slot = Slots.make(multipass, github)
+    assert Slots.finishes(slot.serve_one_job, slot)
     waits = [message for message in caplog.messages if "can't tell whether runner 7604 still runs" in message]
     assert len(waits) == 2
     assert vm.calls[:3] == ["boot ID?", "transfer", "run"]
@@ -434,6 +569,9 @@ def test_dropped_session_in_the_same_boot_is_followed_again(vm, monkeypatch, cap
     caplog.set_level(logging.INFO, logger="runnerd")
 
     def job_ends() -> Iterator[str]:
+        """
+        :return: the following session's output, read while the job, and with it the runner, ends.
+        """
         yield "Job test completed with result: Succeeded\n"
         vm.runner = False
 
@@ -445,8 +583,8 @@ def test_dropped_session_in_the_same_boot_is_followed_again(vm, monkeypatch, cap
     monkeypatch.setattr(runnerd.subprocess, "Popen", sessions)
     monkeypatch.setattr(runnerd, "RETRY_SECONDS", 0)
     github = FakeGitHub(threading.Event(), then_drain=None)
-    slot = make_slot(Multipass("multipass"), github)
-    assert finishes(slot.serve_one_job, slot)
+    slot = Slots.make(Multipass("multipass"), github)
+    assert Slots.finishes(slot.serve_one_job, slot)
     assert vm.calls == ["boot ID?", "transfer", "run", "boot ID?", "alive?", "follow", "boot ID?", "alive?"]
     assert github.events == ["register 7604", "delete 7604"]
     assert "the runner still runs: following it again" in caplog.text
