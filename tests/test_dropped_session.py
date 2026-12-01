@@ -133,6 +133,47 @@ def test_dropped_session_is_followed_until_the_runner_exits(caplog):
     assert "Job test completed" in caplog.text
 
 
+def test_failed_reattachment_keeps_the_registration(caplog):
+    """
+    When following a runner that still runs fails to start, the slot tries again within the same job: it keeps the
+    runner's registration, and doesn't restore the slot under its job.
+    """
+    events: list = []
+    multipass = FakeMultipass(events, alive=[True, True, False])
+    failures = [MultipassError("could not run multipass: [Errno 24] Too many open files")]
+    started = multipass.follow
+
+    def follow_fails_once(name):
+        if failures:
+            events.append("follow")
+            raise failures.pop()
+        return started(name)
+
+    multipass.follow = follow_fails_once
+    make_slot(multipass, FakeGitHub(events)).serve_one_job()
+    assert events == ["runner", "alive?", "follow", "alive?", "follow", "alive?", "delete"]
+    assert "could not follow runner" in caplog.text
+
+
+def test_sessions_that_drop_at_once_are_paced(monkeypatch):
+    """A session that ends soon after it started isn't followed by another at once: the slot waits RETRY_SECONDS."""
+    monkeypatch.setattr(runnerd, "RETRY_SECONDS", 0.3)
+    events: list = []
+    multipass = FakeMultipass(events, alive=[True, True, False])
+    times = {}
+    for name in ("runner", "follow"):
+        method = getattr(multipass, name)
+
+        def timed(*args, method=method, name=name):
+            times[name] = time.monotonic()
+            return method(*args)
+
+        setattr(multipass, name, timed)
+    make_slot(multipass, FakeGitHub(events)).serve_one_job()
+    assert events == ["runner", "alive?", "alive?", "follow", "alive?", "delete"]
+    assert times["follow"] - times["runner"] >= 0.3
+
+
 def test_released_runner_is_not_followed():
     """A runner the slot released while it was idle isn't followed, though it may still run; the slot isn't asked."""
     events: list = []

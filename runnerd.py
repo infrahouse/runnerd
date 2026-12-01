@@ -843,14 +843,34 @@ class Slot(threading.Thread):
             return
         try:
             recoveries = self.multipass.recoveries
+            started = time.monotonic()
             self._follow(self.multipass.runner(self.slot, jit_config), runner_name)
             while self._runner_still_runs(runner_id, recoveries):
+                pause = started + RETRY_SECONDS - time.monotonic()
+                if pause > 0:
+                    # Not another session at once after one that ended soon after it started, or failed to start:
+                    # one that drops again and again mustn't become a stream of multipass commands.
+                    self.killed.wait(pause)
+                    continue
                 LOG.warning(
                     "[%s] the session to runner %s ended, but the runner still runs: following it again",
                     self.slot,
                     runner_name,
                 )
-                self._follow(self.multipass.follow(self.slot), runner_name)
+                started = time.monotonic()
+                try:
+                    session = self.multipass.follow(self.slot)
+                except MultipassError as error:
+                    # The runner still runs: keep its registration, and try again.
+                    LOG.warning(
+                        "[%s] could not follow runner %s again (%s): trying again in %d s",
+                        self.slot,
+                        runner_name,
+                        error,
+                        RETRY_SECONDS,
+                    )
+                    continue
+                self._follow(session, runner_name)
         finally:
             with self.lock:
                 self.runner_id, self.process = None, None
