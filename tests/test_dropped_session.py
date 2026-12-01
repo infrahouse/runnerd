@@ -47,7 +47,7 @@ class FakeMultipass:
         self.events = events
         self.alive = list(alive)
         self.states = list(states)
-        self.recoveries = 0
+        self.turned_off = {"mac-1": 0, "mac-2": 0}
 
     def runner(self, _name, _jit_config):
         """The first session: it ends with exit code 255, as a dropped multipass exec does."""
@@ -58,6 +58,10 @@ class FakeMultipass:
         """A later session, which ends when the runner does."""
         self.events.append("follow")
         return FakeProcess(["Job test completed with result: Succeeded"], 0)
+
+    def times_turned_off(self, name):
+        """How many times a recovery turned the slot's VM off."""
+        return self.turned_off[name]
 
     def state(self, _name):
         """The next state in states; Running once they run out."""
@@ -242,20 +246,30 @@ def test_asks_again_until_it_can_tell(caplog, states, alive):
     assert "can't tell whether runner 7 still runs" in caplog.text
 
 
-def test_recovery_means_the_runner_is_gone():
-    """A recovery during the session turned the VM off: the runner went with it, and the slot doesn't ask the VM."""
+@pytest.mark.parametrize(
+    "slot_turned_off, expected",
+    [
+        ("mac-1", ["runner", "delete"]),
+        ("mac-2", ["runner", "alive?", "follow", "alive?", "delete"]),
+    ],
+)
+def test_recovery_during_the_session(slot_turned_off, expected):
+    """
+    A recovery that turned the slot's VM off took its runner with it: the slot doesn't ask the VM. One that didn't
+    (it turned another slot's off, and couldn't confirm this one's) leaves the slot to ask its runner as usual.
+    """
     events: list = []
-    multipass = FakeMultipass(events, alive=[])
+    multipass = FakeMultipass(events, alive=[True, False])
     started = multipass.runner
 
     def runner_then_recovery(name, jit_config):
         session = started(name, jit_config)
-        multipass.recoveries += 1
+        multipass.turned_off[slot_turned_off] += 1
         return session
 
     multipass.runner = runner_then_recovery
     make_slot(multipass, FakeGitHub(events)).serve_one_job()
-    assert events == ["runner", "delete"]
+    assert events == expected
 
 
 def test_kill_ends_the_wait(monkeypatch):
@@ -310,16 +324,26 @@ def test_sessions_run_the_script(monkeypatch):
     assert started == [prefix + ["run", "encoded-jit-config"], prefix + ["follow"]]
 
 
-@pytest.mark.usefixtures("cli")
-def test_recovery_is_counted_before_sessions_end():
-    """recover() counts itself, then ends the runners' sessions, so their slots know the runners are gone."""
-    multipass = Multipass("multipass", recover_slots=["windows-1"])
+@pytest.mark.parametrize("returncode", [0, 1])
+def test_recovery_counts_only_vms_confirmed_off(cli, caplog, returncode):
+    """
+    recover() counts a slot's VM as turned off only when its script reports it Off, then ends every runner's
+    session, so that each slot asks. A failed Start-Service (exit 1) doesn't undo VMs already off.
+    """
+    cli.powershell = subprocess.CompletedProcess(
+        [], returncode, "off windows-1\noff other\n", "windows-2: Hyper-V was unable to find a virtual machine"
+    )
+    multipass = Multipass("multipass", recover_slots=["windows-1", "windows-2"])
     session = FakeProcess([], 0)
     session.poll = lambda: None
     multipass.sessions = [session]
     multipass.recover()
-    assert multipass.recoveries == 1
+    assert (multipass.times_turned_off("windows-1"), multipass.times_turned_off("windows-2")) == (1, 0)
+    assert multipass.times_turned_off("other") == 0
     assert session.killed
+    assert "could not confirm that windows-2 turned off" in caplog.text
+    assert ("restarting multipassd failed (exit 1)" in caplog.text) is (returncode == 1)
+    assert "'windows-1', 'windows-2'" in cli.scripts[0]
 
 
 def run_script(tmp_path, *args: str, env: Optional[dict] = None) -> subprocess.CompletedProcess:
