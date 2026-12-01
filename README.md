@@ -368,9 +368,10 @@ folders.
    /bin/launchctl bootout "gui/$(/usr/bin/id -u)/com.infrahouse.runnerd"
    ```
 
-   Past the 600 s, launchd kills runnerd. A job still running then goes on in its slot, unwatched, until the slot is
-   rebuilt (step 4) or restored by the start in step 5, and its runner stays registered until that start removes it
-   (see What runnerd does on its own).
+   Past the 600 s, launchd kills runnerd. A job still running then goes on in its slot, unwatched, until it ends, or
+   until the slot is rebuilt (step 4) or restored by the start in step 5. If the job ends first, its one-job runner
+   goes with it; if not, the start in step 5 removes the runner once it has restored the slot (see What runnerd does
+   on its own).
 
    On Windows, `schtasks /End` stops runnerd at once, without a drain, and turning the slots off then fails a job in
    progress. First check that the host's runners are idle: the organization's settings list them, with their status,
