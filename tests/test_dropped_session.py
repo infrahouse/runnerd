@@ -47,7 +47,8 @@ class FakeMultipass:
         self.events = events
         self.alive = list(alive)
         self.states = list(states)
-        self.turned_off = {"mac-1": 0, "mac-2": 0}
+        # By slot: when a confirmed turn-off of its VM began, as Multipass.turned_off_at.
+        self.turned_off_at: dict = {}
 
     def runner(self, _name, _jit_config):
         """The first session: it ends with exit code 255, as a dropped multipass exec does."""
@@ -59,9 +60,9 @@ class FakeMultipass:
         self.events.append("follow")
         return FakeProcess(["Job test completed with result: Succeeded"], 0)
 
-    def times_turned_off(self, name):
-        """How many times a recovery turned the slot's VM off."""
-        return self.turned_off[name]
+    def turned_off_after(self, name, moment):
+        """Whether a confirmed turn-off of the slot's VM began after the moment."""
+        return self.turned_off_at.get(name, float("-inf")) > moment
 
     def state(self, _name):
         """The next state in states; Running once they run out."""
@@ -257,24 +258,27 @@ def test_asks_again_until_it_can_tell(caplog, states, alive):
 
 
 @pytest.mark.parametrize(
-    "slot_turned_off, expected",
+    "slot_turned_off, began, expected",
     [
-        ("mac-1", ["runner", "delete"]),
-        ("mac-2", ["runner", "alive?", "follow", "alive?", "delete"]),
+        ("mac-1", "after the runner started", ["runner", "delete"]),
+        ("mac-1", "before the runner started", ["runner", "alive?", "follow", "alive?", "delete"]),
+        ("mac-2", "after the runner started", ["runner", "alive?", "follow", "alive?", "delete"]),
     ],
 )
-def test_recovery_during_the_session(slot_turned_off, expected):
+def test_recovery_during_the_session(slot_turned_off, began, expected):
     """
-    A recovery that turned the slot's VM off took its runner with it: the slot doesn't ask the VM. One that didn't
-    (it turned another slot's off, and couldn't confirm this one's) leaves the slot to ask its runner as usual.
+    A recovery that turned the slot's VM off, in a turn-off that began after the runner started, took the runner with
+    it: the slot doesn't ask the VM. One whose turn-off began before the runner started (its result came in late, the
+    slot having restored the VM since), or that turned another slot's VM off, leaves the slot to ask as usual.
     """
     events: list = []
     multipass = FakeMultipass(events, alive=[True, False])
     started = multipass.runner
+    before = time.monotonic()
 
     def runner_then_recovery(name, jit_config):
         session = started(name, jit_config)
-        multipass.turned_off[slot_turned_off] += 1
+        multipass.turned_off_at[slot_turned_off] = before if began == "before the runner started" else time.monotonic()
         return session
 
     multipass.runner = runner_then_recovery
@@ -333,11 +337,21 @@ def test_sessions_run_the_script(monkeypatch):
     assert started == [prefix + ["run", "encoded-jit-config"], prefix + ["follow"]]
 
 
+def running_session() -> FakeProcess:
+    """
+    :return: a multipass exec session that is still running.
+    """
+    session = FakeProcess([], 0)
+    session.poll = lambda: None
+    return session
+
+
 @pytest.mark.parametrize("after_off", ["exits", "hangs"])
 def test_recovery_counts_only_vms_confirmed_off(cli, caplog, after_off):
     """
-    recover() counts a slot's VM as turned off only once its script says Off, and then even if PowerShell hangs after
-    saying so. It ends every runner's session, so that each slot asks, also when the service then fails to start.
+    recover() records a slot's VM as turned off only once its script says Off, and then even if PowerShell hangs after
+    saying so. It ends each VM's sessions after its turn-off, so that each slot asks, also when the service then
+    fails to start.
     """
 
     def answer(script: str) -> subprocess.CompletedProcess:
@@ -353,16 +367,69 @@ def test_recovery_counts_only_vms_confirmed_off(cli, caplog, after_off):
 
     cli.powershell = answer
     multipass = Multipass("multipass", recover_slots=["windows-1", "windows-2"])
-    session = FakeProcess([], 0)
-    session.poll = lambda: None
-    multipass.sessions = [session]
+    sessions = {"windows-1": [running_session()], "windows-2": [running_session()]}
+    multipass.sessions = {name: list(slot_sessions) for name, slot_sessions in sessions.items()}
+    before = time.monotonic()
     multipass.recover()
-    assert (multipass.times_turned_off("windows-1"), multipass.times_turned_off("windows-2")) == (1, 0)
-    assert session.killed
+    assert multipass.turned_off_after("windows-1", before)
+    assert not multipass.turned_off_after("windows-1", time.monotonic())
+    assert not multipass.turned_off_after("windows-2", before)
+    assert all(session.killed for slot_sessions in sessions.values() for session in slot_sessions)
     assert "windows-2 not confirmed off" in caplog.text
     assert "restarting multipassd failed (exit None): took over 120 s" in caplog.text
     assert ["Stop-Process" in cli.scripts[0], "Start-Service" in cli.scripts[-1]] == [True, True]
     assert not cli.commands("list"), "multipassd isn't waited for when its service didn't start"
+
+
+@pytest.mark.usefixtures("cli")
+def test_recovery_leaves_sessions_that_start_during_a_turn_off():
+    """
+    A session that starts while its VM's turn-off runs is for a runner the turn-off may not have touched: recover()
+    leaves it, and records the turn-off as beginning before that runner started.
+    """
+    multipass = Multipass("multipass", recover_slots=["windows-1"])
+    earlier, later = running_session(), running_session()
+    multipass.sessions = {"windows-1": [earlier]}
+    moments = {}
+    turn_off = multipass._turn_off  # pylint: disable=protected-access
+
+    def turn_off_while_a_runner_starts(name):
+        moments["runner started"] = time.monotonic()
+        multipass.sessions.setdefault(name, []).append(later)
+        return turn_off(name) or True
+
+    multipass._turn_off = turn_off_while_a_runner_starts  # pylint: disable=protected-access
+    multipass.recover()
+    assert earlier.killed and not later.killed
+    assert not multipass.turned_off_after("windows-1", moments["runner started"])
+
+
+def test_one_recovery_at_a_time(monkeypatch):
+    """
+    Timeouts during a recovery don't start another, and the interval to the next counts from the end of the one
+    that ran.
+    """
+    multipass = Multipass("multipass", recover_slots=["windows-1"])
+    entered, release = threading.Event(), threading.Event()
+    recoveries = []
+
+    def slow_recovery():
+        recoveries.append(time.monotonic())
+        entered.set()
+        release.wait(5)
+
+    monkeypatch.setattr(multipass, "recover", slow_recovery)
+    first = threading.Thread(target=lambda: [multipass.timed_out() for _ in range(runnerd.RECOVER_AFTER_TIMEOUTS)])
+    first.start()
+    assert entered.wait(5)
+    monkeypatch.setattr(runnerd, "RECOVER_INTERVAL_SECONDS", 0)
+    for _ in range(runnerd.RECOVER_AFTER_TIMEOUTS * 2):
+        multipass.timed_out()
+    assert len(recoveries) == 1, "no second recovery while the first runs"
+    release.set()
+    first.join(5)
+    assert multipass.last_recovery >= recoveries[0]
+    assert not multipass.recovering
 
 
 def run_script(tmp_path, *args: str, env: Optional[dict] = None) -> subprocess.CompletedProcess:
