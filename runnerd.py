@@ -44,9 +44,17 @@ SNAPSHOT = "clean"
 # setup-runner-slot in base.yaml writes it last; a slot without it isn't usable.
 READY_MARKER = "/var/lib/runner-slot/ready"
 RUNNER_SCRIPT_PATH = "/tmp/runner.sh"
+# The kernel's ID of the boot a slot's VM is in, which every user can read: a new one, at random, every boot. A slot
+# that has booted since its runner started is in another boot, and nothing starts the runner at boot: it's gone (see
+# Multipass.runner and runner_alive). RUNNER_SCRIPT has the path too.
+BOOT_ID_PATH = "/proc/sys/kernel/random/boot_id"
+BOOT_ID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 # The runner's side of a slot, run as the runner user (see Multipass.runner, follow and runner_alive):
-#   run <jitconfig>  runs the runner for one job with its output in a file, and follows the file until the runner
-#                    exits (tail --pid). The session ends when the runner does, whatever the job left running.
+#   run <jitconfig> <boot ID>
+#                    runs the runner for one job with its output in a file, and follows the file until the runner
+#                    exits (tail --pid). The session ends when the runner does, whatever the job left running. Only in
+#                    the boot whose ID runnerd read before it sent the script: in another boot, the runner doesn't
+#                    start (exit 3), as runnerd takes a slot that has booted since for one whose runner is gone.
 #   alive            prints "alive" while the runner runs, "gone" once it doesn't, and nothing (exit 1) when it can't
 #                    tell.
 #   follow           follows the file again until the runner exits: for when the session that ran it dropped.
@@ -62,6 +70,11 @@ log=/home/runner/runner.log
 invocation="^/bin/bash ${runner//./[.]} --jitconfig "
 case "${1:-}" in
     run)
+        boot=$(cat /proc/sys/kernel/random/boot_id 2> /dev/null)
+        if [ -z "$boot" ] || [ "$boot" != "${3:-}" ]; then
+            echo "the slot is in boot ${boot:-?}, not ${3:-?}, which runnerd read: not starting the runner" >&2
+            exit 3
+        fi
         # There is no EC2 instance metadata service here. Without this, every AWS SDK client a job creates without
         # credentials first waits about 2 s for one to answer; the jobs' processes inherit it from the runner.
         export AWS_EC2_METADATA_DISABLED=true
@@ -89,7 +102,7 @@ case "${1:-}" in
         tail -n 0 -F --pid="$pid" "$log" 2> /dev/null
         ;;
     *)
-        echo "usage: $0 run <jitconfig> | alive | follow" >&2
+        echo "usage: $0 run <jitconfig> <boot ID> | alive | follow" >&2
         exit 2
         ;;
 esac
@@ -318,6 +331,8 @@ class Multipass:
         # By slot: held while a session to it starts, and while a recovery turns its VM off (see recover()).
         self.slot_locks: Dict[str, threading.Lock] = {}
         self.sessions_lock = threading.Lock()
+        # By slot: the boot ID its VM had when runner() last started a runner in it (see runner_alive()).
+        self.boot_ids: Dict[str, str] = {}
 
     def run(
         self,
@@ -743,16 +758,38 @@ class Multipass:
         hold the session open after the runner has gone. The session can still drop while the runner runs, though:
         see runner_alive() and follow().
 
+        The slot's boot ID is read first, and kept for runner_alive(). The script starts the runner only in that boot:
+        a slot that boots before the session starts (a recovery can turn it off, and multipass exec start it again)
+        doesn't run one that runner_alive() would take for gone.
+
         :param name: the slot.
         :param jit_config: the runner's encoded just-in-time configuration.
         :return: the session, whose output is the runner's.
-        :raises MultipassError: when the script can't be transferred or multipass can't start.
+        :raises MultipassError: when the slot's boot ID can't be read, the script can't be transferred, or multipass
+            can't start.
         """
+        self.boot_ids.pop(name, None)
+        boot_id = self.boot_id(name)
         # multipass exec on Windows never closes the remote end's standard input, so nothing here relies on it: the
         # script goes in with multipass transfer, which reads it from its own standard input ("-"). No file on the
         # host holds it, so there's nothing to remove afterwards.
         self.run("transfer", "-", f"{name}:{RUNNER_SCRIPT_PATH}", timeout=60, stdin=RUNNER_SCRIPT.encode())
-        return self._session(name, "run", jit_config)
+        self.boot_ids[name] = boot_id
+        return self._session(name, "run", jit_config, boot_id)
+
+    def boot_id(self, name: str) -> str:
+        """
+        The ID of the boot the slot's VM is in: the kernel picks a new one at random every boot. Read as multipass
+        exec's default user, not through RUNNER_SCRIPT, which a boot removes with the rest of /tmp.
+
+        :param name: the slot.
+        :return: the boot ID.
+        :raises MultipassError: when the slot can't be asked, or answers anything but a boot ID.
+        """
+        answer = self.run("exec", name, "--", "cat", BOOT_ID_PATH).stdout.strip()
+        if not BOOT_ID.fullmatch(answer):
+            raise MultipassError(f"asked for {name}'s boot ID, the slot answered {answer!r}")
+        return answer
 
     def follow(self, name: str) -> subprocess.Popen:
         """
@@ -770,12 +807,26 @@ class Multipass:
         """
         Whether the runner that runner() started in the slot still runs.
 
-        The slot answers with a word, not an exit code: a failed multipass exec mustn't read as either answer.
+        A slot whose VM has booted since runner() started the runner has a new boot ID, and no runner: nothing starts
+        one at boot. That is the answer, whatever brought the VM back up; the script isn't asked, as the boot took it
+        from /tmp. In the same boot, the script's alive mode answers. It answers with a word, not an exit code: a
+        failed multipass exec mustn't read as either answer. Without a boot ID from runner(), only the script is asked.
 
         :param name: the slot.
-        :return: True while the runner runs, False once it has exited.
+        :return: True while the runner runs, False once it has exited or the VM has booted since it started.
         :raises MultipassError: when the slot can't be asked, or answers anything else.
         """
+        started_in = self.boot_ids.get(name)
+        if started_in is not None:
+            booted = self.boot_id(name)
+            if booted != started_in:
+                LOG.warning(
+                    "[%s] has booted since its runner started (boot %s, now %s): the runner is gone",
+                    name,
+                    started_in,
+                    booted,
+                )
+                return False
         result = self.run("exec", name, "--", "sudo", "-u", "runner", "-H", "bash", RUNNER_SCRIPT_PATH, "alive")
         answer = result.stdout.strip()
         if answer not in ("alive", "gone"):
@@ -1178,13 +1229,14 @@ class Slot(threading.Thread):
         of restoring the slot under its job. A dropped multipass exec session ends while the runner goes on.
 
         The VM and the runner as they are now decide: not GitHub, which answers 404 for a runner the token can't see,
-        too; nor a recovery that turned the VM off, after which multipass exec may have started it again, and a
-        runner on it. Asks until it gets an answer, every RETRY_SECONDS: restoring the slot on a guess could end a
-        running job.
+        too; nor a recovery that turned the VM off, by itself. A VM that is stopped or off runs no runner, and neither
+        does one that has booted since the runner started, whatever brought it back up (see
+        Multipass.runner_alive()). Asks until it gets an answer, every RETRY_SECONDS: restoring the slot on a guess
+        could end a running job.
 
         :param runner_id: the runner's ID at GitHub, for the log.
         :return: True while the runner runs; False once it has exited, was released (release_if_idle()), or the VM is
-            stopped, off or gone, and when kill() stops the slot.
+            stopped, off, gone or has booted since the runner started, and when kill() stops the slot.
         """
         while not self.killed.is_set():
             with self.lock:

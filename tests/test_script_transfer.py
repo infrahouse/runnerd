@@ -5,6 +5,9 @@ import pytest
 import runnerd
 from runnerd import RUNNER_SCRIPT, Multipass, MultipassError
 
+# What the slot answers runner()'s question for its boot ID with.
+BOOT_ID = "0f6c1b7e-3a52-4d8e-9a1c-5b7d2e4f6a80\n"
+
 
 class FakeSession:
     """What subprocess.Popen returns for a runner's multipass exec session: still running, with no output."""
@@ -26,6 +29,7 @@ def test_runner_streams_the_script(cli, monkeypatch):
     """
     started = []
     monkeypatch.setattr(runnerd.subprocess, "Popen", lambda argv, **kwargs: started.append(argv) or FakeSession())
+    cli.exec_stdout = BOOT_ID
     Multipass("multipass").runner("mac-1", "jit")
     assert cli.commands("transfer") == [["transfer", "-", "mac-1:/tmp/runner.sh"]]
     options = cli.options[cli.calls.index(["transfer", "-", "mac-1:/tmp/runner.sh"])]
@@ -36,13 +40,16 @@ def test_runner_streams_the_script(cli, monkeypatch):
 
 
 def test_runner_when_the_transfer_fails(cli, monkeypatch):
-    """A transfer that fails is a MultipassError, which the slot retries; no session starts."""
+    """A transfer that fails is a MultipassError, which the slot retries; no session starts, and no boot is kept."""
     started = []
     monkeypatch.setattr(runnerd.subprocess, "Popen", lambda argv, **kwargs: started.append(argv) or FakeSession())
+    cli.exec_stdout = BOOT_ID
     cli.failures["transfer"] = (2, "transfer failed: cannot connect to the multipass socket")
+    multipass = Multipass("multipass")
     with pytest.raises(MultipassError, match="cannot connect"):
-        Multipass("multipass").runner("mac-1", "jit")
+        multipass.runner("mac-1", "jit")
     assert not started
+    assert not multipass.boot_ids
 
 
 def test_other_commands_get_an_empty_standard_input(cli):
