@@ -303,6 +303,19 @@ with the same commands.
 
 What runnerd does on its own, and logs:
 
+- At start, runnerd removes this host's runners from an earlier run (named `<host>-<slot>-<8 hex>`), which a run that
+  was stopped at once, crashed or lost power left registered. One that GitHub doesn't report busy goes at once, online
+  or offline, so that no job reaches it before its slot is restored. A busy one goes once runnerd has restored its
+  slot, which ends it, or once GitHub no longer reports it busy. GitHub can refuse to remove a runner that it still
+  reports busy (it answers 422), even after its slot is restored: runnerd then tries again every minute. Once it has
+  removed every leftover it found, runnerd asks GitHub again, and stops when GitHub lists none. If GitHub can't be
+  reached at start, runnerd asks again every minute, and leaves alone the runners it has registered by then. A drain
+  stops the removal; the next start takes it up again.
+- On Windows, before any slot starts, runnerd asks multipassd for one `multipass list`, and gives it 60 s. If it
+  doesn't answer in that time, runnerd recovers it at once: it ends multipassd, turns the slots' VMs off in Hyper-V,
+  and starts the service again. Without the check, each slot's first command would wait its own 120 s, one slot after
+  another, before three timeouts in a row brought the recovery. If multipassd still doesn't answer after the recovery,
+  the slots start all the same, and their timeouts bring the next recovery, 10 minutes after this one at the earliest.
 - When the `multipass exec` session to a runner ends, runnerd asks the slot whether the runner still runs (whether
   the `run.sh --jitconfig` that runnerd started is still a process there) before it restores the slot. A session
   that dropped (multipassd restarting, say) while the job goes on is followed again ("following it again" in the

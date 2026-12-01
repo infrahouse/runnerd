@@ -2,7 +2,7 @@
 
 import json
 import subprocess
-from typing import Callable, Dict, List, Optional, Tuple
+from typing import Callable, Dict, List, Optional, Set, Tuple
 
 import pytest
 
@@ -38,7 +38,8 @@ class FakeMultipassCLI:
 
     Like Multipass, it stops only a Running instance unless --force is given; with refuse_graceful_stop, it doesn't
     stop a Running one either (an unresponsive VM, say). A command word in failures fails with the exit code and
-    message given there; list_stdout, when set, replaces list's output.
+    message given there, and one in hanging times out, as a multipassd that doesn't answer makes it; list_stdout, when
+    set, replaces list's output.
 
     It answers runnerd's PowerShell scripts too (Windows), with what powershell, a function of the script, returns or
     raises, and records each script in scripts.
@@ -50,6 +51,7 @@ class FakeMultipassCLI:
         # Each call's keyword arguments to subprocess.run (cwd, timeout, ...), in the order of calls.
         self.options: List[dict] = []
         self.failures: Dict[str, Tuple[int, str]] = {}
+        self.hanging: Set[str] = set()
         self.list_stdout: Optional[str] = None
         self.exec_stdout = ""
         self.refuse_graceful_stop = False
@@ -82,6 +84,8 @@ class FakeMultipassCLI:
         args = list(argv[1:])
         self.calls.append(args)
         self.options.append(kwargs)
+        if args[0] in self.hanging:
+            raise subprocess.TimeoutExpired(argv, kwargs.get("timeout"))
         code, stdout, stderr = self.answer(args)
         if not kwargs.get("text"):
             # runnerd reads multipass's output as bytes, as subprocess gives it without text=True.
