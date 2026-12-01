@@ -116,7 +116,10 @@ LOG = logging.getLogger("runnerd")
 
 
 class MultipassError(Exception):
-    """A multipass command failed, timed out, or printed something runnerd can't read. The slot retries."""
+    """
+    A multipass command failed, timed out, or printed something runnerd can't read; or, on Windows, Hyper-V couldn't
+    say how a slot's VM is. The slot retries.
+    """
 
 
 class GitHubError(Exception):
@@ -297,12 +300,11 @@ class Multipass:
         self.last_recovery: Optional[float] = None
         # Set while a recovery runs: there is only ever one.
         self.recovering = False
-        # By slot: when the latest turn-off of its VM that Hyper-V confirmed began, in monotonic() time (see
-        # turned_off_after()).
-        self.turned_off_at: Dict[str, float] = {}
         self.recovery_lock = threading.Lock()
         # The runners' multipass exec sessions, by slot, which a recovery ends: see recover().
         self.sessions: Dict[str, List[subprocess.Popen]] = {}
+        # By slot: held while a session to it starts, and while a recovery turns its VM off (see recover()).
+        self.slot_locks: Dict[str, threading.Lock] = {}
         self.sessions_lock = threading.Lock()
 
     def run(
@@ -384,27 +386,24 @@ class Multipass:
         if ended.returncode != 0:
             # Turning the VMs off still helps: carry on.
             LOG.error("ending multipassd failed (exit %s): %s", ended.returncode, ended.stderr.strip())
-        # One VM at a time, each with the sessions it can end: the ones to it that exist as its turn-off begins. A
-        # runner's multipass exec session doesn't end on its own when its VM is turned off, so its slot would wait on
-        # it forever. Ended, it lets the slot ask whether its runner still runs: one whose VM is off deregisters its
-        # runner, restores and boots the VM, and registers a new one; one whose VM is still on follows its runner
-        # again if it runs. A session that starts later is for a runner this turn-off may not have touched.
+        # One VM at a time, with its slot's lock held, so that no session to it starts while it's turned off: every
+        # session to it then started before the turn-off, and is ended after it. A runner's multipass exec session
+        # doesn't end on its own when its VM is turned off, so its slot would wait on it forever. Ending it decides
+        # nothing about the runner: the slot then asks the VM, as it is by then, whether the runner still runs (see
+        # Slot._runner_still_runs), and follows it again if it does. A session that starts after the turn-off is to
+        # the VM as it is then: multipass exec even starts a stopped instance.
         unconfirmed = []
         for name in self.recover_slots:
-            began = time.monotonic()
-            with self.sessions_lock:
-                sessions = self.sessions.pop(name, [])
-            if self._turn_off(name):
-                # Recorded before the sessions end, so that the slot knows its runner went with the VM.
-                with self.recovery_lock:
-                    self.turned_off_at[name] = max(began, self.turned_off_at.get(name, began))
-            else:
-                unconfirmed.append(name)
-            for session in sessions:
-                if session.poll() is None:
-                    session.kill()
+            with self._slot_lock(name):
+                with self.sessions_lock:
+                    sessions = self.sessions.pop(name, [])
+                if not self._turn_off(name):
+                    unconfirmed.append(name)
+                for session in sessions:
+                    if session.poll() is None:
+                        session.kill()
         if unconfirmed:
-            LOG.warning("%s not confirmed off: their slots ask their runners as usual", ", ".join(unconfirmed))
+            LOG.warning("%s not confirmed off", ", ".join(unconfirmed))
         started = self.powershell("Start-Service -Name Multipass", 120)
         if started.returncode != 0:
             # The next timeouts bring the next recovery, RECOVER_INTERVAL_SECONDS from now.
@@ -481,19 +480,19 @@ class Multipass:
         LOG.warning("[%s] turning its VM off failed (exit %s): %s", name, result.returncode, result.stderr.strip())
         return False
 
-    def turned_off_after(self, name: str, moment: float) -> bool:
+    def hyperv_state(self, name: str) -> str:
         """
-        Whether a recovery turned the slot's VM off after a moment: in a turn-off that began after it, and that Hyper-V
-        confirmed. A runner that started at that moment went with the VM then. One that started after the turn-off
-        began may have started after the VM was back, so a turn-off whose result comes in late counts for neither.
+        Windows: the slot's VM's state as Hyper-V has it, for when multipass can't say (Unknown, say).
 
         :param name: the slot.
-        :param moment: a time.monotonic(), such as when a runner started.
-        :return: True when such a turn-off began after the moment.
+        :return: Off, Running, Saved, Paused, ...
+        :raises MultipassError: when PowerShell can't say.
         """
-        with self.recovery_lock:
-            began = self.turned_off_at.get(name)
-        return began is not None and began > moment
+        result = self.powershell(f"(Get-VM -Name '{name}' -ErrorAction Stop).State", 60)
+        state = result.stdout.strip()
+        if result.returncode != 0 or not state:
+            raise MultipassError(f"Hyper-V can't say how {name} is (exit {result.returncode}): {result.stderr.strip()}")
+        return state
 
     def states(self) -> Dict[str, str]:
         """
@@ -748,23 +747,33 @@ class Multipass:
         :return: the session, with the script's output, standard error included, as text.
         :raises MultipassError: when multipass can't start.
         """
-        try:
-            session = subprocess.Popen(  # pylint: disable=consider-using-with
-                [self.path, "exec", name, "--", "sudo", "-u", "runner", "-H", "bash", RUNNER_SCRIPT_PATH, *args],
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                bufsize=1,
-            )
-        except OSError as error:
-            raise MultipassError(f"could not run {self.path}: {error}") from error
-        with self.sessions_lock:
-            running = [other for other in self.sessions.get(name, []) if other.poll() is None]
-            self.sessions[name] = running + [session]
+        # Not while a recovery turns the slot's VM off: see recover().
+        with self._slot_lock(name):
+            try:
+                session = subprocess.Popen(  # pylint: disable=consider-using-with
+                    [self.path, "exec", name, "--", "sudo", "-u", "runner", "-H", "bash", RUNNER_SCRIPT_PATH, *args],
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.STDOUT,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    bufsize=1,
+                )
+            except OSError as error:
+                raise MultipassError(f"could not run {self.path}: {error}") from error
+            with self.sessions_lock:
+                running = [other for other in self.sessions.get(name, []) if other.poll() is None]
+                self.sessions[name] = running + [session]
         return session
+
+    def _slot_lock(self, name: str) -> threading.Lock:
+        """
+        :param name: the slot.
+        :return: the lock that keeps a session to the slot from starting while a recovery turns its VM off.
+        """
+        with self.sessions_lock:
+            return self.slot_locks.setdefault(name, threading.Lock())
 
 
 def on_ac_power() -> bool:
@@ -873,9 +882,9 @@ class Slot(threading.Thread):
             self.github.delete(runner_id)
             return
         try:
-            runner_started = started = time.monotonic()
+            started = time.monotonic()
             self._follow(self.multipass.runner(self.slot, jit_config), runner_name)
-            while self._runner_still_runs(runner_id, runner_started):
+            while self._runner_still_runs(runner_id):
                 pause = started + RETRY_SECONDS - time.monotonic()
                 if pause > 0:
                     # Not another session at once after one that ended soon after it started, or failed to start:
@@ -952,28 +961,31 @@ class Slot(threading.Thread):
         returncode = process.wait()
         LOG.info("[%s] the session to runner %s exited %d", self.slot, runner_name, returncode)
 
-    def _runner_still_runs(self, runner_id: int, runner_started: float) -> bool:
+    def _runner_still_runs(self, runner_id: int) -> bool:
         """
         After a session to the runner ended: whether the runner still runs, so that the slot follows it again instead
         of restoring the slot under its job. A dropped multipass exec session ends while the runner goes on.
 
-        Only the slot itself is asked, not GitHub: GitHub answers 404 for a runner the token can't see, too. Asks
-        until it gets an answer, every RETRY_SECONDS: restoring the slot on a guess could end a running job.
+        The VM and the runner as they are now decide: not GitHub, which answers 404 for a runner the token can't see,
+        too; nor a recovery that turned the VM off, after which multipass exec may have started it again, and a
+        runner on it. Asks until it gets an answer, every RETRY_SECONDS: restoring the slot on a guess could end a
+        running job.
 
         :param runner_id: the runner's ID at GitHub, for the log.
-        :param runner_started: the time.monotonic() at which the slot started the runner.
-        :return: True while the runner runs; False once it has exited, was released (release_if_idle()), or went
-            with the VM, which a recovery turned off or which is stopped or gone, and when kill() stops the slot.
+        :return: True while the runner runs; False once it has exited, was released (release_if_idle()), or the VM is
+            stopped, off or gone, and when kill() stops the slot.
         """
         while not self.killed.is_set():
             with self.lock:
                 if self.released:
                     return False
-            if self.multipass.turned_off_after(self.slot, runner_started):
-                return False
             try:
                 state = self.multipass.state(self.slot)
                 if state in (None, "Stopped"):
+                    return False
+                # Multipass can't say how the VM is (Unknown, as a recovery can leave it), but Hyper-V can: a VM that
+                # is off runs no runner.
+                if state != "Running" and self.multipass.hyperv and self.multipass.hyperv_state(self.slot) == "Off":
                     return False
                 if state != "Running":
                     raise MultipassError(f"{self.slot} is {state}")
