@@ -357,8 +357,11 @@ folders.
 
    On Windows, `schtasks /End` stops runnerd at once, and a job in progress fails. First check that the host's
    runners are idle: the organization's settings list them, with their status, under Actions → Runners. Then, in an
-   elevated PowerShell, stop runnerd and the slots. A stopped runnerd leaves its runners registered and listening in
-   the slots; stopping the slots keeps GitHub from handing one of them a job that the next start would kill:
+   elevated PowerShell, stop runnerd and turn the slots' VMs off. A stopped runnerd leaves its runners registered and
+   listening in the slots; turning the slots off keeps GitHub from handing one of them a job that the next start would
+   kill. Hyper-V turns them off rather than `multipass stop` shutting them down: the next start restores every slot
+   from its clean snapshot, so a clean shutdown buys nothing, and `multipass stop` hangs when multipassd does (see
+   step 4):
 
    ```powershell
    & {
@@ -367,8 +370,8 @@ folders.
        if ($LASTEXITCODE -ne 0) { throw "schtasks /End exited $LASTEXITCODE" }
        $config = Get-Content -Raw -LiteralPath C:\runnerd\windows.json | ConvertFrom-Json
        $slots = 1..$config.slots | ForEach-Object { "$($config.host)-$_" }
-       & 'C:\Program Files\Multipass\bin\multipass.exe' stop @slots
-       if ($LASTEXITCODE -ne 0) { throw "multipass stop exited $LASTEXITCODE" }
+       Stop-VM -Name $slots -TurnOff -Force
+       Get-VM -Name $slots | Select-Object Name, State
    }
    ```
 
@@ -415,6 +418,19 @@ folders.
    $python = 'C:\Program Files\Python313\python.exe'
    & $python C:\runnerd\runnerd.py build --force --config C:\runnerd\windows.json
    ```
+
+   On Windows, `run` brings back a multipassd that stopped answering, but `build` doesn't. Hyper-V
+   moves its Default Switch to a new subnet now and then, and multipassd then waits for the slots on the old one:
+   every multipass command hangs, `multipass list` included. With the slots' VMs off (step 2), end multipassd and
+   start the service again, in an elevated PowerShell, before you build:
+
+   ```powershell
+   Get-Process -Name multipassd -ErrorAction SilentlyContinue | Stop-Process -Force
+   Start-Service -Name Multipass
+   & 'C:\Program Files\Multipass\bin\multipass.exe' list
+   ```
+
+   The service starts again any slot it had as running when it ended; `build --force` and `run` take care of that.
 
 5. Start runnerd, and check that every slot registers a runner and reports `Listening for Jobs`:
 
