@@ -39,7 +39,8 @@ class FakeMultipassCLI:
     Like Multipass, it stops only a Running instance unless --force is given; with refuse_graceful_stop, it doesn't
     stop a Running one either (an unresponsive VM, say). A command word in failures fails with the exit code and
     message given there, and one in hanging times out, as a multipassd that doesn't answer makes it; list_stdout, when
-    set, replaces list's output.
+    set, replaces list's output. A command word in handlers is answered by its function instead, from the command's
+    arguments: as the rest of a VM (its boot, its files) would answer it, say.
 
     It answers runnerd's PowerShell scripts too (Windows), with what powershell, a function of the script, returns or
     raises, and records each script in scripts.
@@ -53,6 +54,7 @@ class FakeMultipassCLI:
         self.failures: Dict[str, Tuple[int, str]] = {}
         self.hanging: Set[str] = set()
         self.list_stdout: Optional[str] = None
+        self.handlers: Dict[str, Callable[[List[str]], Tuple[int, str, str]]] = {}
         self.exec_stdout = ""
         self.refuse_graceful_stop = False
         self.scripts: List[str] = []
@@ -103,6 +105,8 @@ class FakeMultipassCLI:
         if word in self.failures:
             code, message = self.failures[word]
             return code, "", message
+        if word in self.handlers:
+            return self.handlers[word](args)
         if word == "list":
             listing = [
                 {"name": name, "state": state, "ipv4": [], "release": "24.04 LTS"}

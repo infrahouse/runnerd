@@ -5,27 +5,38 @@ POSIX only: on Windows these are skipped. The script runs in the slots, never on
 """
 
 import os
+import pathlib
 import subprocess
 import sys
 from typing import Iterator, Optional
 
 import pytest
 
-from runnerd import RUNNER_SCRIPT
+from runnerd import BOOT_ID_PATH, RUNNER_SCRIPT
 
 pytestmark = pytest.mark.skipif(sys.platform == "win32", reason="runs the slot's bash script, with /bin/bash and pgrep")
 
 
+# The boot ID run_script's slot has booted with, in tmp_path/boot_id: not /proc's, which a Mac doesn't have.
+BOOT_ID = "0f6c1b7e-3a52-4d8e-9a1c-5b7d2e4f6a80"
+
+
 def run_script(tmp_path, *args: str, env: Optional[dict] = None) -> subprocess.CompletedProcess:
     """
-    Runs RUNNER_SCRIPT with the runner user's home in tmp_path.
+    Runs RUNNER_SCRIPT with the runner user's home in tmp_path, and the boot ID in tmp_path/boot_id (BOOT_ID, unless
+    the test wrote another).
 
     :param args: the mode and its arguments.
     :param env: the script's environment; this process's when None.
     :return: the finished script.
     """
+    boot_id = tmp_path / "boot_id"
+    if not boot_id.exists():
+        boot_id.write_text(BOOT_ID + "\n", encoding="utf-8")
     script = tmp_path / "runner.sh"
-    script.write_text(RUNNER_SCRIPT.replace("/home/runner", str(tmp_path)), encoding="utf-8")
+    script.write_text(
+        RUNNER_SCRIPT.replace("/home/runner", str(tmp_path)).replace(BOOT_ID_PATH, str(boot_id)), encoding="utf-8"
+    )
     return subprocess.run(
         ["bash", str(script), *args], capture_output=True, text=True, check=False, timeout=10, env=env
     )
@@ -110,6 +121,51 @@ def test_script_alive_when_pgrep_fails(tmp_path, stand_in_runner):
     result = run_script(tmp_path, "alive", env={**os.environ, "PATH": f"{fake_bin}:{os.environ['PATH']}"})
     assert (result.returncode, result.stdout) == (1, "")
     assert "pgrep exited 3" in result.stderr
+
+
+@pytest.fixture(name="run_sh_that_exits")
+def fixture_run_sh_that_exits(tmp_path: pathlib.Path) -> None:
+    """
+    tmp_path/actions-runner/run.sh, which says it started, with its arguments, and exits: the runner, as the script's
+    run mode starts it.
+
+    :param tmp_path: the runner user's home, as run_script sets it.
+    """
+    (tmp_path / "actions-runner").mkdir()
+    (tmp_path / "actions-runner" / "run.sh").write_text('echo "started with $*"\n', encoding="utf-8")
+
+
+@pytest.mark.usefixtures("run_sh_that_exits")
+def test_script_runs_the_runner_in_the_boot_runnerd_read(tmp_path):
+    """
+    run starts the runner with the JIT configuration, and follows its output until it exits, when the slot is still in
+    the boot whose ID runnerd read before it sent the script.
+    """
+    result = run_script(tmp_path, "run", "encoded-jit-config", BOOT_ID)
+    assert (result.returncode, result.stdout) == (0, "started with --jitconfig encoded-jit-config\n")
+
+
+@pytest.mark.usefixtures("run_sh_that_exits")
+@pytest.mark.parametrize("boot_id", ["8d3e0a51-7c2b-4f69-b1e4-0a9c3d5e7f12", "", None])
+def test_script_doesnt_run_the_runner_in_another_boot(tmp_path, boot_id):
+    """
+    run doesn't start the runner when the slot has booted since runnerd read its boot ID, or when runnerd gave none:
+    runnerd takes a slot that has booted since the runner started for one whose runner is gone (see
+    Multipass.runner_alive), so a runner must never run in a later boot.
+    """
+    result = run_script(tmp_path, "run", "encoded-jit-config", *([] if boot_id is None else [boot_id]))
+    assert (result.returncode, result.stdout) == (3, "")
+    assert "not starting the runner" in result.stderr
+    assert not (tmp_path / "runner.log").exists()
+
+
+@pytest.mark.usefixtures("run_sh_that_exits")
+def test_script_doesnt_run_the_runner_without_a_boot_id_to_read(tmp_path):
+    """A slot whose boot ID can't be read doesn't start the runner either: it isn't the boot runnerd read."""
+    (tmp_path / "boot_id").mkdir()
+    result = run_script(tmp_path, "run", "encoded-jit-config", BOOT_ID)
+    assert (result.returncode, result.stdout) == (3, "")
+    assert not (tmp_path / "runner.log").exists()
 
 
 def test_script_refuses_an_unknown_mode(tmp_path):

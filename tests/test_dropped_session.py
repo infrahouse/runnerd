@@ -370,9 +370,8 @@ def test_drain_ends_a_slot_whose_vm_is_off_while_multipass_list_fails(monkeypatc
 
 def test_after_a_recovery_the_slot_asks_the_vm(cli):
     """
-    A recovery that turned the slot's VM off decides nothing about its runner. Here the VM was confirmed off and
-    multipassd restarted after the script's upload; then multipass exec started the VM again, with the runner on it.
-    When that runner's session drops, the slot asks the VM as it is, and follows the runner.
+    A recovery that turned the slot's VM off decides nothing about its runner by itself. Afterwards, when the runner's
+    session drops, the slot asks the VM as it is then, and follows a runner it says still runs.
     """
     cli.powershell = lambda script: subprocess.CompletedProcess([], 0, "off\n" if "Stop-VM" in script else "", "")
     multipass = Multipass("multipass", recover_slots=["mac-1"])
@@ -436,16 +435,22 @@ def test_runner_alive_when_exec_fails(cli):
         Multipass("multipass").runner_alive("mac-1")
 
 
-@pytest.mark.usefixtures("cli")
-def test_sessions_run_the_script(monkeypatch):
-    """runner() runs the script's run mode with the JIT configuration, follow() its follow mode, both as runner."""
+def test_sessions_run_the_script(cli, monkeypatch):
+    """
+    runner() runs the script's run mode with the JIT configuration and the slot's boot ID, follow() its follow mode,
+    both as runner.
+    """
     started = []
     monkeypatch.setattr(runnerd.subprocess, "Popen", lambda argv, **kwargs: started.append(argv) or FakeProcess([], 0))
+    cli.exec_stdout = "0f6c1b7e-3a52-4d8e-9a1c-5b7d2e4f6a80\n"
     multipass = Multipass("multipass")
     multipass.runner("mac-1", "encoded-jit-config")
     multipass.follow("mac-1")
     prefix = ["multipass", "exec", "mac-1", "--", "sudo", "-u", "runner", "-H", "bash", "/tmp/runner.sh"]
-    assert started == [prefix + ["run", "encoded-jit-config"], prefix + ["follow"]]
+    assert started == [
+        prefix + ["run", "encoded-jit-config", "0f6c1b7e-3a52-4d8e-9a1c-5b7d2e4f6a80"],
+        prefix + ["follow"],
+    ]
 
 
 def running_session() -> FakeProcess:
