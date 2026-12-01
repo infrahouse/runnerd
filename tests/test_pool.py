@@ -17,7 +17,10 @@ class FakeSlot(threading.Thread):
     Records the Pool's calls to it.
     """
 
-    def __init__(self, name: str, draining: threading.Event, drains_promptly: bool = True, crash: bool = False):
+    def __init__(self, name: str, draining: threading.Event, drains_promptly: bool = True, crash: str = ""):
+        """
+        :param crash: "at once" to crash as it starts, "draining" once draining begins; "" never to.
+        """
         super().__init__(name=name, daemon=True)
         self.slot = name
         self.draining = draining
@@ -25,15 +28,19 @@ class FakeSlot(threading.Thread):
         self.crash = crash
         self.finish = threading.Event()
         self.calls: list = []
+        self.ended_cleanly = False
 
     def run(self) -> None:
         """Waits like a slot: until draining (if it drains promptly) or until finish; or crashes at once."""
-        if self.crash:
+        if self.crash == "at once":
             raise KeyError("runner")
         while not self.finish.is_set():
+            if self.crash == "draining" and self.draining.is_set():
+                raise KeyError("runner")
             if self.drains_promptly and self.draining.is_set():
-                return
+                break
             self.finish.wait(0.01)
+        self.ended_cleanly = True
 
     def release_if_idle(self) -> None:
         """Records the release."""
@@ -94,13 +101,33 @@ def test_second_signal_stops_without_waiting_for_busy_slots():
         slot.finish.set()
 
 
-def test_a_crashed_slot_drains_the_rest_and_exits_1(monkeypatch):
-    """A slot whose thread ends on an unexpected error makes the Pool drain and return 1, to be restarted."""
+@pytest.mark.parametrize(
+    "slot_options",
+    [
+        [{"crash": "at once"}, {}],
+        [{"crash": "at once"}],
+        [{"crash": "at once"}, {"crash": "at once"}],
+    ],
+)
+def test_a_crashed_slot_drains_the_rest_and_exits_1(monkeypatch, slot_options):
+    """
+    A slot whose thread ends on an unexpected error makes the Pool drain and return 1, to be restarted: also when it
+    was the only slot, or every slot crashed, before serve() first looked.
+    """
     monkeypatch.setattr(threading, "excepthook", lambda args: None)
-    pool, serving, result = make_pool({"crash": True}, {})
+    pool, serving, result = make_pool(*slot_options)
     serving.join(timeout=5)
     assert result == {"code": 1}
-    assert pool.draining.is_set()
+    assert pool.crashed() == [slot.slot for slot in pool.slots if slot.crash]
+
+
+def test_a_slot_that_crashes_while_draining_exits_1(monkeypatch):
+    """A slot that crashes after draining began (stopping its VM, say) still makes serve() return 1."""
+    monkeypatch.setattr(threading, "excepthook", lambda args: None)
+    pool, serving, result = make_pool({"crash": "draining"}, {})
+    pool.on_signal(signal.SIGTERM, None)
+    serving.join(timeout=5)
+    assert result == {"code": 1}
 
 
 def test_release_idle_goes_on_past_a_github_error():

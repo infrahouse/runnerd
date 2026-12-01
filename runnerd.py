@@ -809,6 +809,8 @@ class Slot(threading.Thread):
         self.released = False
         # Set by kill(), the second stop signal: the slot stops waiting on its runner.
         self.killed = threading.Event()
+        # Set as run() returns, the slot stopped: a thread that ends without it ended on an error it can't retry.
+        self.ended_cleanly = False
 
     def run(self) -> None:
         while not self.draining.is_set():
@@ -829,6 +831,7 @@ class Slot(threading.Thread):
         except MultipassError:
             LOG.exception("[%s] could not stop", self.slot)
         LOG.info("[%s] stopped", self.slot)
+        self.ended_cleanly = True
 
     def park(self) -> None:
         """On battery: the slot stays stopped until the Mac is on AC power again."""
@@ -1055,7 +1058,7 @@ class Pool:
         self.draining = draining
         # Set by the second signal: serve() returns without waiting for the slots.
         self.stopping = threading.Event()
-        # A slot's thread ended before draining began: serve() returns 1.
+        # A slot's thread ended on an error it can't retry: serve() returns 1.
         self.failed = False
 
     def drain(self) -> None:
@@ -1086,6 +1089,13 @@ class Pool:
             except GitHubError:
                 LOG.exception("[%s] could not release its runner", slot.slot)
 
+    def crashed(self) -> List[str]:
+        """
+        :return: the slots whose thread has ended on an error the slot can't retry, which log_uncaught_in_thread
+            logged.
+        """
+        return [slot.slot for slot in self.slots if not slot.is_alive() and not slot.ended_cleanly]
+
     def serve(self) -> int:
         """
         Starts the slots, and waits until they have all stopped after draining, or a second signal.
@@ -1103,12 +1113,12 @@ class Pool:
                 busy = [slot.slot for slot in self.slots if slot.is_alive()]
                 LOG.info("stopping now, without waiting for %s", ", ".join(busy))
                 break
-            if not self.draining.is_set() and not all(slot.is_alive() for slot in self.slots):
-                # A slot's thread ends only once draining starts: one that ended sooner stopped on an error it can't
-                # retry, which log_uncaught_in_thread logged. Drain, and exit non-zero to be started again.
-                LOG.error("a slot stopped on an unexpected error: draining, to exit and be restarted")
+            crashed = self.crashed()
+            if crashed and not self.failed:
+                LOG.error("%s stopped on an unexpected error: draining, to exit and be restarted", ", ".join(crashed))
                 self.failed = True
-                self.drain()
+                if not self.draining.is_set():
+                    self.drain()
             if self.config.require_ac_power and not self.draining.is_set():
                 now_on_ac = on_ac_power()
                 if was_on_ac and not now_on_ac:
@@ -1116,6 +1126,9 @@ class Pool:
                     self.release_idle()
                 was_on_ac = now_on_ac
             time.sleep(DRAIN_POLL_SECONDS if self.draining.is_set() else POWER_POLL_SECONDS)
+        # A slot that crashed after the last check, or before the first: the loop above ends once no slot is alive.
+        if self.crashed():
+            self.failed = True
         return 1 if self.failed else 0
 
 
