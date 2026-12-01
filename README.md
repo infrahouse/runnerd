@@ -136,9 +136,16 @@ with the same commands.
 
 1. Install Multipass from <https://canonical.com/multipass/install>. It installs `/usr/local/bin/multipass`.
 
-   runnerd runs on `/usr/bin/python3`, which comes with Apple's Command Line Tools. If `/usr/bin/python3 --version`
-   doesn't print a version, install them (`/usr/bin/xcode-select --install`) and try again.
-2. Put this repository at `~/runnerd`, and set `org` in `mac.json`.
+   runnerd runs on `/usr/bin/python3`, which comes with Apple's Command Line Tools, as does `/usr/bin/git`. If
+   `/usr/bin/python3 --version` doesn't print a version, install them (`/usr/bin/xcode-select --install`) and try
+   again.
+2. Clone this repository to `~/runnerd` (a clone, so that it can be upgraded: see Upgrading), and set `org` in
+   `mac.json`:
+
+   ```bash
+   /usr/bin/git clone https://github.com/infrahouse/runnerd.git "$HOME/runnerd"
+   ```
+
 3. Store the token (above).
 4. Build the slots (takes several minutes; they build in parallel):
 
@@ -182,11 +189,12 @@ with the same commands.
    Enable-WindowsOptionalFeature -Online -FeatureName Microsoft-Hyper-V -All
    ```
 
-   Then install Python, and Multipass 1.17.2 from Canonical's installer, checked against the SHA-256 GitHub lists
-   for it. If any step fails, the block stops:
+   Then install Python, Git, and Multipass 1.17.2 from Canonical's installer, checked against the SHA-256 GitHub
+   lists for it. If any step fails, the block stops:
 
    ```powershell
    & "$env:LOCALAPPDATA\Microsoft\WindowsApps\winget.exe" install --exact --id Python.Python.3.13 --scope machine
+   & "$env:LOCALAPPDATA\Microsoft\WindowsApps\winget.exe" install --exact --id Git.Git --scope machine
    & {
        $ErrorActionPreference = 'Stop'
        $ProgressPreference = 'SilentlyContinue'  # Invoke-WebRequest's progress bar slows the download down
@@ -220,8 +228,16 @@ with the same commands.
    releases. A later release works too, as long as it still has the `hyperv` driver: change the version and the
    SHA-256 above, and check that `set local.driver=hyperv` still succeeds.
 
-   The commands below assume winget put Python in `C:\Program Files\Python313`; set `$python` to wherever yours is.
-2. Put this repository at `C:\runnerd`, and set `org` in `windows.json`.
+   The commands below assume winget put Python in `C:\Program Files\Python313` and Git in `C:\Program Files\Git`;
+   set `$python` and `$git` to wherever yours are.
+2. Clone this repository to `C:\runnerd` (a clone, so that it can be upgraded: see Upgrading), and set `org` in
+   `windows.json`:
+
+   ```powershell
+   $git = 'C:\Program Files\Git\cmd\git.exe'
+   & $git clone https://github.com/infrahouse/runnerd.git C:\runnerd
+   ```
+
 3. Store the token (above).
 4. Build the slots:
 
@@ -280,7 +296,7 @@ with the same commands.
 - Rebuild the slots (`build --force`, with runnerd stopped) when GitHub releases a new runner (bump the version and
   both SHA-256s in `base.yaml` first), and once a month for Ubuntu's security updates. Between rebuilds every job
   boots the same snapshot, so its packages get no newer. A runner that is behind updates itself at the start of every
-  job, which costs time.
+  job, which costs time. Upgrading runnerd itself is below.
 - `reset: "relaunch"` in the config deletes and relaunches a slot from `base.yaml` for every job, instead of restoring
   the snapshot. It's slower (minutes per job). Use it only if the host's Multipass can't snapshot.
 - `runnerd.py destroy --config <host>.json` deletes the slots.
@@ -299,6 +315,118 @@ What runnerd does on its own, and logs:
   restored. `build` never forces: the clean snapshot must come from a clean shutdown.
 - If a slot stops on an error runnerd can't retry, `run` drains the other slots and exits 1, with the traceback in
   the log; launchd or the scheduled task starts it again.
+
+## Upgrading
+
+An upgrade is a `git pull` of `main` in the clone the setup made, with runnerd stopped. A copy that isn't a clone (a
+ZIP download, say) can't pull: stop runnerd, clone the repository next to it, carry your config over, and swap the two
+folders.
+
+1. Fetch, and see what the upgrade would change:
+
+   ```bash
+   /usr/bin/git -C "$HOME/runnerd" fetch
+   /usr/bin/git -C "$HOME/runnerd" log --oneline HEAD..origin/main
+   /usr/bin/git -C "$HOME/runnerd" diff --stat HEAD origin/main
+   ```
+
+   ```powershell
+   $git = 'C:\Program Files\Git\cmd\git.exe'
+   & $git -C C:\runnerd fetch
+   & $git -C C:\runnerd log --oneline HEAD..origin/main
+   & $git -C C:\runnerd diff --stat HEAD origin/main
+   ```
+
+   The files that change say what else the upgrade takes:
+
+   | Changed | Also |
+   | --- | --- |
+   | `base.yaml` | Rebuild the slots (step 4). |
+   | `mac.json` or `windows.json`, which you edited | Keep your settings (step 3). |
+   | `com.infrahouse.runnerd.plist` or `runnerd-task.xml` | Install it again (step 6 of the setup) after step 4. |
+
+   Anything else, `runnerd.py` included, needs only steps 2, 3 and 5.
+
+2. Stop runnerd.
+
+   On the Mac, this drains it: idle runners are deregistered, busy ones finish their job (up to 600 s):
+
+   ```bash
+   /bin/launchctl bootout "gui/$(/usr/bin/id -u)/com.infrahouse.runnerd"
+   ```
+
+   On Windows, `schtasks /End` stops runnerd at once, and a job in progress fails. First check that the host's
+   runners are idle: the organization's settings list them, with their status, under Actions → Runners. Then, in an
+   elevated PowerShell, stop runnerd and the slots. A stopped runnerd leaves its runners registered and listening in
+   the slots; stopping the slots keeps GitHub from handing one of them a job that the next start would kill:
+
+   ```powershell
+   & {
+       $ErrorActionPreference = 'Stop'
+       & 'C:\Windows\System32\schtasks.exe' /End /TN runnerd
+       if ($LASTEXITCODE -ne 0) { throw "schtasks /End exited $LASTEXITCODE" }
+       $config = Get-Content -Raw -LiteralPath C:\runnerd\windows.json | ConvertFrom-Json
+       $slots = 1..$config.slots | ForEach-Object { "$($config.host)-$_" }
+       & 'C:\Program Files\Multipass\bin\multipass.exe' stop @slots
+       if ($LASTEXITCODE -ne 0) { throw "multipass stop exited $LASTEXITCODE" }
+   }
+   ```
+
+   GitHub shows those runners offline a minute or two later. They take no jobs, and a later start of runnerd removes
+   them, if GitHub hasn't already.
+
+3. Pull:
+
+   ```bash
+   /usr/bin/git -C "$HOME/runnerd" pull --ff-only
+   ```
+
+   ```powershell
+   $git = 'C:\Program Files\Git\cmd\git.exe'
+   & $git -C C:\runnerd pull --ff-only
+   ```
+
+   If git refuses because your changes to the config "would be overwritten by merge", it has changed nothing. Set
+   your changes aside, pull, and bring them back:
+
+   ```bash
+   /usr/bin/git -C "$HOME/runnerd" stash
+   /usr/bin/git -C "$HOME/runnerd" pull --ff-only
+   /usr/bin/git -C "$HOME/runnerd" stash pop
+   ```
+
+   ```powershell
+   & $git -C C:\runnerd stash
+   & $git -C C:\runnerd pull --ff-only
+   & $git -C C:\runnerd stash pop
+   ```
+
+   If `stash pop` reports a conflict, the config has conflict markers in it, and runnerd can't read it: edit it to
+   keep your settings and the new ones, then `git reset -q` and `git stash drop`. `git pull --autostash` is no
+   shortcut here: when it conflicts, it leaves the markers in the config and exits 0 all the same.
+
+4. If `base.yaml` changed, rebuild the slots:
+
+   ```bash
+   /usr/bin/python3 "$HOME/runnerd/runnerd.py" build --force --config "$HOME/runnerd/mac.json"
+   ```
+
+   ```powershell
+   $python = 'C:\Program Files\Python313\python.exe'
+   & $python C:\runnerd\runnerd.py build --force --config C:\runnerd\windows.json
+   ```
+
+5. Start runnerd, and check that every slot registers a runner and reports `Listening for Jobs`:
+
+   ```bash
+   /bin/launchctl bootstrap "gui/$(/usr/bin/id -u)" "$HOME/Library/LaunchAgents/com.infrahouse.runnerd.plist"
+   /usr/bin/tail -f "$HOME/Library/Logs/runnerd.log"
+   ```
+
+   ```powershell
+   & 'C:\Windows\System32\schtasks.exe' /Run /TN runnerd
+   Get-Content -Encoding UTF8 -Wait -Tail 30 -LiteralPath C:\runnerd\runnerd.log
+   ```
 
 ## Development
 
