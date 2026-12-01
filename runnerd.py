@@ -110,6 +110,12 @@ RETRY_SECONDS = 60
 RECOVER_AFTER_TIMEOUTS = 3
 # ... and not more often than this.
 RECOVER_INTERVAL_SECONDS = 600
+# After a recovery has started multipassd again: how long runnerd waits for it to answer, and how often it asks.
+RECOVER_WAIT_SECONDS = 300
+RECOVER_POLL_SECONDS = 10
+# Windows, at startup: how long multipassd gets to answer one multipass list before runnerd recovers it at once (see
+# Multipass.recover_if_not_answering).
+STARTUP_CHECK_SECONDS = 60
 POWERSHELL = r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe"
 
 LOG = logging.getLogger("runnerd")
@@ -368,12 +374,7 @@ class Multipass:
                 return
             self.timeouts_in_a_row = 0
             self.recovering = True
-        try:
-            self.recover()
-        finally:
-            with self.recovery_lock:
-                self.recovering = False
-                self.last_recovery = time.monotonic()
+        self._recover_and_record()
 
     def recover(self) -> None:
         """
@@ -416,7 +417,7 @@ class Multipass:
             LOG.error("restarting multipassd failed (exit %s): %s", started.returncode, started.stderr.strip())
             return
         # Not through run(): a timeout here must not count toward another recovery.
-        deadline = time.monotonic() + 300
+        deadline = time.monotonic() + RECOVER_WAIT_SECONDS
         while time.monotonic() < deadline:
             try:
                 answer = subprocess.run(
@@ -433,8 +434,45 @@ class Multipass:
                     return
             except subprocess.TimeoutExpired:
                 LOG.info("multipassd doesn't answer yet")
-            time.sleep(10)
+            time.sleep(RECOVER_POLL_SECONDS)
         LOG.error("multipassd still doesn't answer after the restart")
+
+    def recover_if_not_answering(self) -> None:
+        """
+        Windows, at startup, before any slot's first multipass command: one multipass list, which gets
+        STARTUP_CHECK_SECONDS, and a recovery at once (see recover()) if multipassd doesn't answer in that time.
+        Otherwise the slots' first commands would each wait MULTIPASS_TIMEOUT_SECONDS, one slot after another (they
+        take turns at LIFECYCLE), before RECOVER_AFTER_TIMEOUTS of them brought the recovery.
+
+        A list that fails rather than hangs is an answer, and a multipass that can't run isn't for a recovery to mend:
+        both are logged, and the slots retry as they would without the check. A recovery that doesn't bring multipassd
+        back is logged too; the slots' timeouts bring the next one, RECOVER_INTERVAL_SECONDS after it.
+        """
+        LOG.debug("multipass list --format json")
+        try:
+            # Not through run(): this timeout is acted on here, not counted toward a later recovery.
+            result = subprocess.run(
+                [self.path, "list", "--format", "json"],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                errors="replace",
+                timeout=STARTUP_CHECK_SECONDS,
+                check=False,
+            )
+        except subprocess.TimeoutExpired:
+            LOG.warning("multipass list took over %d s at startup", STARTUP_CHECK_SECONDS)
+        except OSError as error:
+            LOG.warning("could not run %s at startup: %s", self.path, error)
+            return
+        else:
+            if result.returncode != 0:
+                LOG.warning("multipass list exited %d at startup: %s", result.returncode, result.stderr.strip())
+            return
+        with self.recovery_lock:
+            self.timeouts_in_a_row = 0
+            self.recovering = True
+        self._recover_and_record()
 
     @staticmethod
     def powershell(script: str, timeout: int) -> subprocess.CompletedProcess:
@@ -772,6 +810,18 @@ class Multipass:
                 running = [other for other in self.sessions.get(name, []) if other.poll() is None]
                 self.sessions[name] = running + [session]
         return session
+
+    def _recover_and_record(self) -> None:
+        """
+        Runs recover(), which the caller has marked as running (recovering, under recovery_lock), and records when it
+        ended, from which RECOVER_INTERVAL_SECONDS counts.
+        """
+        try:
+            self.recover()
+        finally:
+            with self.recovery_lock:
+                self.recovering = False
+                self.last_recovery = time.monotonic()
 
     def _slot_lock(self, name: str) -> threading.Lock:
         """
@@ -1400,6 +1450,8 @@ def run(config: Config, multipass: Multipass) -> int:
     LOG.info("%d slots, labels %s", len(pool.slots), ",".join(config.labels))
     # In a thread of its own: right after boot GitHub may not answer yet, and the slots needn't wait for it.
     threading.Thread(target=leftovers.watch, args=(draining,), name="leftovers", daemon=True).start()
+    if sys.platform == "win32":
+        multipass.recover_if_not_answering()
     # Until now no slot has started, and a signal stops runnerd as it would any program, at once.
     pool.install_signal_handlers()
     try:
