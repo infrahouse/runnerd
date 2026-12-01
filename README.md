@@ -271,9 +271,12 @@ with the same commands.
 
 - `runnerd.py status --config <host>.json` shows the slots.
 - Stopping `run`: the first Ctrl-C or SIGTERM drains it (idle runners are deregistered, busy ones finish their job).
-  A second one stops it at once and fails the jobs in progress. On Windows, `schtasks /End /TN runnerd` stops it at
-  once. On the Mac, `launchctl bootout "gui/$(id -u)/com.infrahouse.runnerd"` drains it and keeps launchd from
-  starting it again, as `KeepAlive` does after any other exit; busy runners get the plist's `ExitTimeOut` (600 s).
+  A second one stops it at once, without waiting for a slot that is restoring, booting or stopping its VM. It doesn't
+  stop the VMs, though, and ending runnerd's `multipass exec` sessions doesn't end the runners in them: a job in
+  progress can run on, unwatched, until the next `run` stops and restores every slot before it serves. On Windows,
+  `schtasks /End /TN runnerd` stops it at once, the same way. On the Mac,
+  `launchctl bootout "gui/$(id -u)/com.infrahouse.runnerd"` drains it and keeps launchd from starting it again, as
+  `KeepAlive` does after any other exit; busy runners get the plist's `ExitTimeOut` (600 s).
 - Rebuild the slots (`build --force`, with runnerd stopped) when GitHub releases a new runner (bump the version and
   both SHA-256s in `base.yaml` first), and once a month for Ubuntu's security updates. Between rebuilds every job
   boots the same snapshot, so its packages get no newer. A runner that is behind updates itself at the start of every
@@ -281,6 +284,38 @@ with the same commands.
 - `reset: "relaunch"` in the config deletes and relaunches a slot from `base.yaml` for every job, instead of restoring
   the snapshot. It's slower (minutes per job). Use it only if the host's Multipass can't snapshot.
 - `runnerd.py destroy --config <host>.json` deletes the slots.
+
+What runnerd does on its own, and logs:
+
+- When the `multipass exec` session to a runner ends, runnerd asks the slot whether the runner still runs (whether
+  the `run.sh --jitconfig` that runnerd started is still a process there) before it restores the slot. A session
+  that dropped (multipassd restarting, say) while the job goes on is followed again ("following it again" in the
+  log). Until multipass can answer, the slot waits and asks again every minute; it never restores a slot on a guess,
+  nor because GitHub no longer lists the runner, nor because a recovery turned its VM off: it asks the VM as it is
+  then. On Windows, when multipass can't say how a slot's VM is (Unknown, or `multipass list` failing, as a
+  recovery can leave it), Hyper-V is asked, and a VM that is off runs no runner.
+- A slot that multipass reports Unknown, Suspended or Starting, as a multipassd recovery on Windows can leave it, or
+  one that doesn't stop gracefully, is forced off (`multipass stop --force`, Multipass 1.14 or later) before it's
+  restored. `build` never forces: the clean snapshot must come from a clean shutdown.
+- If a slot stops on an error runnerd can't retry, `run` drains the other slots and exits 1, with the traceback in
+  the log; launchd or the scheduled task starts it again.
+
+## Development
+
+runnerd itself needs nothing outside Python's standard library. The tests and the linters (pytest, black, pylint)
+go in a virtualenv:
+
+```bash
+python3 -m venv .venv
+. .venv/bin/activate
+make bootstrap
+make lint
+make test
+```
+
+The tests stand in for multipass and GitHub: none of them starts a VM or calls GitHub. The ones in
+`tests/test_runner_script.py` run the slots' runner script, so they need a POSIX host (bash, `/bin/bash` and
+`pgrep`): on Windows they're skipped. `make` alone lists the targets.
 
 ## Files
 
@@ -291,6 +326,8 @@ with the same commands.
 | `mac.json`, `windows.json` | Example host settings. |
 | `com.infrahouse.runnerd.plist` | The Mac's LaunchAgent (a template). |
 | `runnerd-task.xml` | The Windows scheduled task (a template). |
+| `tests/` | The tests (pytest). |
+| `Makefile`, `pyproject.toml`, `.pylintrc`, `requirements-dev.txt` | Development targets and the tools' settings. |
 
 ## License
 
