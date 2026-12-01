@@ -460,6 +460,10 @@ folders.
    }
    ```
 
+   If `multipass list` fails or hangs right after the start, multipassd may not be up yet (`run`'s recovery gives it
+   up to 5 minutes): run `& 'C:\Program Files\Multipass\bin\multipass.exe' list` on its own again, not the block,
+   which would end multipassd again.
+
    Once `multipass list` answers, run `build --force` again. The service starts again any slot it had as running when
    it ended, so multipass may report a slot Running or Unknown, not only Stopped. `build --force` deletes each slot
    that exists and launches it anew. A start of `run`, before a slot serves, leaves it as it is if it's Stopped, stops
