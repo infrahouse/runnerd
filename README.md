@@ -440,21 +440,31 @@ folders.
 
    On Windows, `run` brings back a multipassd that stopped answering, at start and while it serves (see What runnerd
    does on its own), but `build` doesn't. Hyper-V moves its Default Switch to a new subnet now and then, and
-   multipassd then waits for the slots on the old one: every multipass command hangs, `multipass list` included. With
-   the slots' VMs off (step 2), end multipassd and start the service again, in an elevated PowerShell, before you
-   build:
+   multipassd then waits for the slots on the old one: every multipass command hangs, `multipass list` included.
+   `build` then gives up on each slot once its command times out (120 s for `multipass list`, its first), logs the
+   slot's failure with `is multipassd responding?` in it, and exits 1. When it fails that way, do what `run` does, in
+   an elevated PowerShell: end multipassd, turn off the slots' VMs that aren't off (a build can have started some),
+   and start the service again. A slot whose VM the build deleted is passed over. The block stops at the first
+   command that fails:
 
    ```powershell
-   Get-Process -Name multipassd -ErrorAction SilentlyContinue | Stop-Process -Force
-   Start-Service -Name Multipass
-   & 'C:\Program Files\Multipass\bin\multipass.exe' list
+   & {
+       $ErrorActionPreference = 'Stop'
+       $config = Get-Content -Raw -LiteralPath C:\runnerd\windows.json | ConvertFrom-Json
+       $slots = 1..$config.slots | ForEach-Object { "$($config.host)-$_" }
+       Get-Process -Name multipassd -ErrorAction SilentlyContinue | Stop-Process -Force
+       Get-VM -Name $slots -ErrorAction SilentlyContinue | Where-Object State -ne 'Off' | Stop-VM -TurnOff -Force
+       Start-Service -Name Multipass
+       & 'C:\Program Files\Multipass\bin\multipass.exe' list
+       if ($LASTEXITCODE -ne 0) { throw "multipass list exited $LASTEXITCODE" }
+   }
    ```
 
-   The service starts again any slot it had as running when it ended, so multipass may report a slot Running or
-   Unknown, not only Stopped. `build --force` deletes each slot that exists and launches it anew. A start of `run`,
-   before a slot serves, leaves it as it is if it's Stopped, stops it if it's Running (forcing it off if it doesn't
-   stop gracefully), and forces it off if it's Unknown; then it restores the slot's clean snapshot. With
-   `reset: "relaunch"`, the start deletes and relaunches each slot instead.
+   Once `multipass list` answers, run `build --force` again. The service starts again any slot it had as running when
+   it ended, so multipass may report a slot Running or Unknown, not only Stopped. `build --force` deletes each slot
+   that exists and launches it anew. A start of `run`, before a slot serves, leaves it as it is if it's Stopped, stops
+   it if it's Running (forcing it off if it doesn't stop gracefully), and forces it off if it's Unknown; then it
+   restores the slot's clean snapshot. With `reset: "relaunch"`, the start deletes and relaunches each slot instead.
 
 5. Start runnerd, and check that every slot registers a runner and reports `Listening for Jobs`:
 
