@@ -2,6 +2,7 @@
 
 import os
 import signal
+import subprocess
 import threading
 import time
 from types import SimpleNamespace
@@ -57,6 +58,7 @@ class FakeSlot(threading.Thread):
 def fast_polls(monkeypatch):
     """The Pool checks its slots every 10 ms instead of every second or 30."""
     monkeypatch.setattr(runnerd, "POWER_POLL_SECONDS", 0.01)
+    monkeypatch.setattr(runnerd, "SLOT_POLL_SECONDS", 0.01)
     monkeypatch.setattr(runnerd, "DRAIN_POLL_SECONDS", 0.01)
 
 
@@ -172,7 +174,7 @@ def test_two_signals_during_the_quiet_wait_stop_at_once(monkeypatch, make_pool):
     """
     Two signals while serve() waits out its 30 s between power checks stop it at once: it doesn't finish the wait.
     """
-    monkeypatch.setattr(runnerd, "POWER_POLL_SECONDS", 30)
+    monkeypatch.setattr(runnerd, "SLOT_POLL_SECONDS", 30)
     pool, serving, result = make_pool({"drains_promptly": False})
     began = time.monotonic()
     pool.on_signal(signal.SIGTERM, None)
@@ -186,7 +188,7 @@ def test_two_signals_during_the_quiet_wait_stop_at_once(monkeypatch, make_pool):
 
 def test_releasing_on_battery_doesnt_hold_up_a_stop(monkeypatch, make_pool):
     """GitHub calls that release idle runners on battery don't keep serve() from acting on a second signal."""
-    monkeypatch.setattr(runnerd, "POWER_POLL_SECONDS", 30)
+    monkeypatch.setattr(runnerd, "SLOT_POLL_SECONDS", 30)
     monkeypatch.setattr(runnerd, "on_ac_power", lambda: False)
     github_answers = threading.Event()
     monkeypatch.setattr(FakeSlot, "release_if_idle", lambda slot: github_answers.wait(30))
@@ -200,9 +202,44 @@ def test_releasing_on_battery_doesnt_hold_up_a_stop(monkeypatch, make_pool):
     assert time.monotonic() - began < 1
 
 
+def test_a_slow_power_query_doesnt_hold_up_a_stop(monkeypatch, make_pool):
+    """A pmset that doesn't answer keeps neither serve() from acting on a second signal, nor the slots from serving."""
+    monkeypatch.setattr(runnerd, "SLOT_POLL_SECONDS", 30)
+    asked, answered = threading.Event(), threading.Event()
+
+    def slow_pmset() -> bool:
+        asked.set()
+        answered.wait(30)
+        return True
+
+    monkeypatch.setattr(runnerd, "on_ac_power", slow_pmset)
+    pool, serving, result = make_pool({"drains_promptly": False}, require_ac_power=True)
+    assert asked.wait(5), "the power query is under way"
+    began = time.monotonic()
+    pool.on_signal(signal.SIGTERM, None)
+    pool.on_signal(signal.SIGTERM, None)
+    serving.join(timeout=5)
+    answered.set()
+    assert result == {"code": 0}
+    assert time.monotonic() - began < 1
+
+
+@pytest.mark.parametrize("failure", [subprocess.TimeoutExpired("pmset", 30), FileNotFoundError("pmset")])
+def test_power_query_that_fails_is_ac(monkeypatch, caplog, failure):
+    """A pmset that times out or can't run is taken for AC power, logged: nothing is released on a guess."""
+
+    def fail(*_args, **_kwargs):
+        raise failure
+
+    monkeypatch.setattr(runnerd.sys, "platform", "darwin")
+    monkeypatch.setattr(runnerd.subprocess, "run", fail)
+    assert runnerd.on_ac_power() is True
+    assert "taking it for AC power" in caplog.text
+
+
 def test_real_signals_wake_serve(monkeypatch, pools):
     """SIGTERM twice, sent to runnerd's process while serve() waits in the main thread, stops it at once."""
-    monkeypatch.setattr(runnerd, "POWER_POLL_SECONDS", 30)
+    monkeypatch.setattr(runnerd, "SLOT_POLL_SECONDS", 30)
     draining = threading.Event()
     slot = FakeSlot("mac-1", draining, drains_promptly=False)
     pool = Pool(SimpleNamespace(require_ac_power=False), [slot], draining)

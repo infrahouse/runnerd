@@ -97,7 +97,10 @@ case "${1:-}" in
         ;;
 esac
 """
+# On a Mac that serves only on AC power: how often the power source is checked (Pool.watch_power, Slot.park).
 POWER_POLL_SECONDS = 30
+# While serving, run checks this often whether a slot has crashed.
+SLOT_POLL_SECONDS = 30
 # While draining, run checks this often whether the slots have stopped.
 DRAIN_POLL_SECONDS = 1
 # A multipass command that doesn't say otherwise gets this long; past it, it's killed and the slot retries.
@@ -822,10 +825,21 @@ def powershell(script: str, timeout: int) -> subprocess.CompletedProcess:
 
 
 def on_ac_power() -> bool:
-    """macOS: whether the Mac draws from AC power. Elsewhere, always True."""
+    """
+    macOS: whether the Mac draws from AC power. Elsewhere, always True.
+
+    When pmset doesn't answer within 30 s, or can't run, it's taken for AC: no slot is parked, nor runner released, on
+    a guess.
+    """
     if sys.platform != "darwin":
         return True
-    result = subprocess.run(["/usr/bin/pmset", "-g", "batt"], capture_output=True, text=True, check=False)
+    try:
+        result = subprocess.run(
+            ["/usr/bin/pmset", "-g", "batt"], capture_output=True, text=True, check=False, timeout=30
+        )
+    except (subprocess.TimeoutExpired, OSError) as error:
+        LOG.warning("could not ask pmset for the power source (%s): taking it for AC power", error)
+        return True
     first_line = result.stdout.splitlines()[0] if result.stdout else ""
     # "Now drawing from 'AC Power'" or "Now drawing from 'Battery Power'"; a Mac with no battery reports AC.
     return "Battery Power" not in first_line
@@ -1188,6 +1202,19 @@ class Pool:
             except GitHubError:
                 LOG.exception("[%s] could not release its runner", slot.slot)
 
+    def watch_power(self) -> None:
+        """
+        On a Mac that serves only on AC power, in a thread of its own until draining: releases the idle runners when
+        it goes on battery. Here, neither a slow pmset nor GitHub can keep serve() from a signal.
+        """
+        was_on_ac = True
+        while not self.draining.wait(POWER_POLL_SECONDS):
+            now_on_ac = on_ac_power()
+            if was_on_ac and not now_on_ac and not self.draining.is_set():
+                LOG.info("on battery: releasing idle runners")
+                self.release_idle()
+            was_on_ac = now_on_ac
+
     def crashed(self) -> List[str]:
         """
         :return: the slots whose thread has ended on an error the slot can't retry, which log_uncaught_in_thread
@@ -1199,15 +1226,16 @@ class Pool:
         """
         Starts the slots, and waits until they have all stopped after draining, or a second signal.
 
-        Nothing here waits on GitHub or on a slot: GitHub calls run in threads of their own, and a signal ends the
-        wait between two checks. A second signal returns at once.
+        Nothing here waits on GitHub, pmset or a slot: they run in threads of their own (watch_power(), release_idle()),
+        and a signal ends the wait between two checks. A second signal returns at once.
 
         :return: 0, or 1 when a slot stopped on an error it can't retry: launchd or the scheduled task then starts
             runnerd again.
         """
         for slot in self.slots:
             slot.start()
-        was_on_ac = True
+        if self.config.require_ac_power:
+            threading.Thread(target=self.watch_power, name="power", daemon=True).start()
         while True:
             # Two signals that came at once still drain first: idle runners are released in the background.
             if self.signals and not self.draining.is_set():
@@ -1226,13 +1254,7 @@ class Pool:
                     self.drain()
             if not any(slot.is_alive() for slot in self.slots):
                 break
-            if self.config.require_ac_power and not self.draining.is_set():
-                now_on_ac = on_ac_power()
-                if was_on_ac and not now_on_ac:
-                    LOG.info("on battery: releasing idle runners")
-                    threading.Thread(target=self.release_idle, daemon=True).start()
-                was_on_ac = now_on_ac
-            self.wait(DRAIN_POLL_SECONDS if self.draining.is_set() else POWER_POLL_SECONDS)
+            self.wait(DRAIN_POLL_SECONDS if self.draining.is_set() else SLOT_POLL_SECONDS)
         # A slot that crashed after the last check: the loop above ends once no slot is alive.
         if self.crashed():
             self.failed = True
