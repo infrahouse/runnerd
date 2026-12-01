@@ -44,15 +44,18 @@ READY_MARKER = "/var/lib/runner-slot/ready"
 RUNNER_SCRIPT_NAME = "runner.sh"
 RUNNER_SCRIPT_PATH = "/tmp/runner.sh"
 # The runner's side of a slot, run as the runner user (see Multipass.runner, follow and runner_alive):
-#   run <jitconfig>  runs the runner for one job with its output in a file, records its process ID, and follows the
-#                    file until the runner exits (tail --pid). The session ends when the runner does, whatever the job
-#                    left running.
-#   alive            prints "alive" while that runner runs, "gone" once it doesn't.
+#   run <jitconfig>  runs the runner for one job with its output in a file, and follows the file until the runner
+#                    exits (tail --pid). The session ends when the runner does, whatever the job left running.
+#   alive            prints "alive" while the runner runs, "gone" once it doesn't, and nothing (exit 1) when it can't
+#                    tell.
 #   follow           follows the file again until the runner exits: for when the session that ran it dropped.
+# alive and follow find the runner by its command line, not by a record of its process ID: the session could drop
+# before such a record is written, and a job (the runner user has sudo) could remove it. The slot is restored before
+# every job, so the only run.sh running in it is the runner's.
 RUNNER_SCRIPT = """#!/bin/bash
 set -u
+runner=/home/runner/actions-runner/run.sh
 log=/home/runner/runner.log
-pidfile=/tmp/runner.pid
 case "${1:-}" in
     run)
         # There is no EC2 instance metadata service here. Without this, every AWS SDK client a job creates without
@@ -61,23 +64,25 @@ case "${1:-}" in
         # UTC, as on GitHub's and the organization's runners. A slot built before base.yaml set the time zone has
         # the host's.
         export TZ=UTC
-        /home/runner/actions-runner/run.sh --jitconfig "$2" > "$log" 2>&1 < /dev/null &
+        "$runner" --jitconfig "$2" > "$log" 2>&1 < /dev/null &
         pid=$!
-        echo "$pid" > "$pidfile"
         tail -n +1 -F --pid="$pid" "$log" 2> /dev/null
         wait "$pid"
         ;;
     alive)
-        # The recorded process, while it is still the runner's run.sh: a process ID is reused once it's free.
-        pid=$(cat "$pidfile" 2> /dev/null)
-        if [ -n "$pid" ] && grep -qa actions-runner/run.sh "/proc/$pid/cmdline" 2> /dev/null; then
-            echo alive
-        else
-            echo gone
-        fi
+        # pgrep exits 0 when a process matches and 1 when none does; anything else is pgrep failing, not an answer.
+        pgrep -f -- "$runner" > /dev/null
+        found=$?
+        case $found in
+            0) echo alive ;;
+            1) echo gone ;;
+            *) echo "pgrep exited $found" >&2; exit 1 ;;
+        esac
         ;;
     follow)
-        tail -n 0 -F --pid="$(cat "$pidfile")" "$log" 2> /dev/null
+        # No runner to follow: the session ends at once, and the slot asks alive again.
+        pid=$(pgrep -o -f -- "$runner") || exit 0
+        tail -n 0 -F --pid="$pid" "$log" 2> /dev/null
         ;;
     *)
         echo "usage: $0 run <jitconfig> | alive | follow" >&2

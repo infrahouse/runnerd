@@ -1,10 +1,11 @@
 """Tests for a runner whose multipass exec session drops: the slot follows it again instead of restoring under it."""
 
 import logging
+import os
 import subprocess
 import threading
 import time
-from typing import List
+from typing import Iterator, List, Optional
 
 import pytest
 
@@ -242,16 +243,35 @@ def test_recovery_is_counted_before_sessions_end():
     assert session.killed
 
 
-def run_script(tmp_path, *args: str) -> subprocess.CompletedProcess:
+def run_script(tmp_path, *args: str, env: Optional[dict] = None) -> subprocess.CompletedProcess:
     """
-    Runs RUNNER_SCRIPT with its process ID file in tmp_path.
+    Runs RUNNER_SCRIPT with the runner user's home in tmp_path.
 
     :param args: the mode and its arguments.
+    :param env: the script's environment; this process's when None.
     :return: the finished script.
     """
     script = tmp_path / "runner.sh"
-    script.write_text(RUNNER_SCRIPT.replace("/tmp/runner.pid", str(tmp_path / "runner.pid")), encoding="utf-8")
-    return subprocess.run(["bash", str(script), *args], capture_output=True, text=True, check=False, timeout=10)
+    script.write_text(RUNNER_SCRIPT.replace("/home/runner", str(tmp_path)), encoding="utf-8")
+    return subprocess.run(
+        ["bash", str(script), *args], capture_output=True, text=True, check=False, timeout=10, env=env
+    )
+
+
+@pytest.fixture(name="stand_in_runner")
+def fixture_stand_in_runner(tmp_path) -> Iterator[subprocess.Popen]:
+    """
+    A process running tmp_path/actions-runner/run.sh, as the runner's does, until the test ends.
+
+    :return: the process.
+    """
+    (tmp_path / "actions-runner").mkdir()
+    run_sh = tmp_path / "actions-runner" / "run.sh"
+    run_sh.write_text("sleep 30\n", encoding="utf-8")
+    process = subprocess.Popen(["bash", str(run_sh), "--jitconfig", "x"])  # pylint: disable=consider-using-with
+    yield process
+    process.kill()
+    process.wait()
 
 
 def test_script_is_valid_bash():
@@ -260,10 +280,34 @@ def test_script_is_valid_bash():
 
 
 def test_script_alive_without_a_runner(tmp_path):
-    """With no runner recorded, or one that isn't run.sh, alive answers gone."""
+    """With no run.sh running, alive answers gone, and follow ends at once."""
     assert run_script(tmp_path, "alive").stdout == "gone\n"
-    (tmp_path / "runner.pid").write_text("1\n", encoding="utf-8")
+    follow = run_script(tmp_path, "follow")
+    assert (follow.returncode, follow.stdout) == (0, "")
+
+
+def test_script_alive_needs_no_record(tmp_path, stand_in_runner):
+    """
+    alive finds the runner by its command line, so there is no record of it to lose: a runner that runs is alive,
+    and gone once it has exited.
+    """
+    assert not list(tmp_path.glob("*.pid"))
+    assert run_script(tmp_path, "alive").stdout == "alive\n"
+    stand_in_runner.kill()
+    stand_in_runner.wait()
     assert run_script(tmp_path, "alive").stdout == "gone\n"
+
+
+def test_script_alive_when_pgrep_fails(tmp_path, stand_in_runner):
+    """When pgrep itself fails, alive answers neither alive nor gone, and exits non-zero."""
+    assert stand_in_runner.poll() is None
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir()
+    (fake_bin / "pgrep").write_text("#!/bin/sh\nexit 3\n", encoding="utf-8")
+    (fake_bin / "pgrep").chmod(0o755)
+    result = run_script(tmp_path, "alive", env={**os.environ, "PATH": f"{fake_bin}:{os.environ['PATH']}"})
+    assert (result.returncode, result.stdout) == (1, "")
+    assert "pgrep exited 3" in result.stderr
 
 
 def test_script_refuses_an_unknown_mode(tmp_path):
