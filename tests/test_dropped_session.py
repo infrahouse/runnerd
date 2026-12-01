@@ -1,15 +1,17 @@
 """Tests for a runner whose multipass exec session drops: the slot follows it again instead of restoring under it."""
 
 import logging
+import signal
 import subprocess
 import threading
 import time
+from types import SimpleNamespace
 from typing import List
 
 import pytest
 
 import runnerd
-from runnerd import Multipass, MultipassError, Slot
+from runnerd import Multipass, MultipassError, Pool, Slot
 
 
 class FakeProcess:
@@ -73,6 +75,10 @@ class FakeMultipass:
         """The next answer in alive."""
         self.events.append("alive?")
         return next_answer(self.alive)
+
+    def stop(self, _name, **_kwargs):
+        """Records the stop, as a slot's thread stops its VM once it has drained."""
+        self.events.append("stop")
 
 
 class FakeGitHub:
@@ -255,6 +261,7 @@ def test_asks_again_until_it_can_tell(caplog, states, alive):
     make_slot(FakeMultipass(events, alive=alive, states=states), FakeGitHub(events)).serve_one_job()
     assert events[-1] == "delete"
     assert "busy?" not in events
+    assert "hyper-v?" not in events, "only on Windows is Hyper-V asked"
     assert "can't tell whether runner 7 still runs" in caplog.text
 
 
@@ -275,6 +282,90 @@ def test_vm_multipass_cant_say_about(states, hyperv_states, expected):
     multipass.hyperv, multipass.hyperv_states = True, hyperv_states
     make_slot(multipass, FakeGitHub(events)).serve_one_job()
     assert events == expected
+
+
+@pytest.mark.parametrize(
+    "hyperv_states, expected, logged",
+    [
+        (["Off"], ["runner", "hyper-v?", "delete"], ""),
+        (
+            ["Running"],
+            ["runner", "hyper-v?", "alive?", "follow", "alive?", "delete"],
+            "list timed out; Hyper-V says mac-1 is Running",
+        ),
+        (
+            [MultipassError("Hyper-V can't say how mac-1 is")],
+            ["runner", "hyper-v?", "alive?", "follow", "alive?", "delete"],
+            "list timed out; Hyper-V can't say how mac-1 is",
+        ),
+    ],
+)
+def test_vm_multipass_list_fails_for(caplog, hyperv_states, expected, logged):
+    """
+    Windows: when multipass list fails (as it does every time after a recovery that couldn't start multipassd again),
+    Hyper-V is asked, as for an Unknown VM. A VM that is off runs no runner. Anything else Hyper-V says, or a Hyper-V
+    that can't say either, decides nothing: the slot asks again, through multipass, until it can answer.
+    """
+    events: list = []
+    multipass = FakeMultipass(events, alive=[True, False], states=[MultipassError("list timed out")])
+    multipass.hyperv, multipass.hyperv_states = True, hyperv_states
+    make_slot(multipass, FakeGitHub(events)).serve_one_job()
+    assert events == expected
+    assert logged in caplog.text
+
+
+def test_drain_ends_a_slot_whose_vm_is_off_while_multipass_list_fails(monkeypatch):
+    """
+    Windows: a recovery turned the slot's VM off during a job, and couldn't start multipassd again, so multipass list
+    fails every time. The first signal's drain doesn't release the runner, which GitHub still says is busy, but the
+    slot still ends without a second signal: Hyper-V says the VM is off, so the runner is gone, and is deregistered.
+    """
+    monkeypatch.setattr(runnerd, "SLOT_POLL_SECONDS", 0.01)
+    monkeypatch.setattr(runnerd, "DRAIN_POLL_SECONDS", 0.01)
+    events: list = []
+    draining = threading.Event()
+    multipass = FakeMultipass(events, alive=[])
+    multipass.hyperv, multipass.hyperv_states = True, ["Off"]
+    github = FakeGitHub(events, busy=True)
+    asked = threading.Event()
+
+    def busy(runner_id):
+        answer = FakeGitHub.busy(github, runner_id)
+        asked.set()
+        return answer
+
+    def session_until_the_drain_asked(_name, _jit_config):
+        # The runner's session, which the recovery ends once the drain has asked GitHub about the runner.
+        events.append("runner")
+        asked.wait(5)
+        return FakeProcess(["Running job: test"], 255)
+
+    def list_fails(_name):
+        raise MultipassError("multipass list timed out")
+
+    github.busy = busy
+    multipass.runner, multipass.state = session_until_the_drain_asked, list_fails
+    slot = Slot("windows-1", SimpleNamespace(require_ac_power=False), multipass, github, draining)
+    slot.reset = lambda: events.append("reset")
+    pool = Pool(SimpleNamespace(require_ac_power=False), [slot], draining)
+    result: dict = {}
+    serving = threading.Thread(target=lambda: result.update(code=pool.serve()), daemon=True)
+    try:
+        serving.start()
+        deadline = time.monotonic() + 5
+        while "runner" not in events and time.monotonic() < deadline:
+            time.sleep(0.01)
+        pool.on_signal(signal.SIGTERM, None)
+        serving.join(timeout=5)
+        assert not serving.is_alive(), "the drain waited for a second signal"
+        assert not slot.killed.is_set()
+    finally:
+        slot.kill()
+        pool.close()
+    assert result == {"code": 0}
+    assert len(pool.signals) == 1
+    assert slot.ended_cleanly
+    assert events == ["reset", "runner", "busy?", "hyper-v?", "delete", "stop"]
 
 
 def test_after_a_recovery_the_slot_asks_the_vm(cli):

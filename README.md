@@ -292,8 +292,8 @@ What runnerd does on its own, and logs:
   that dropped (multipassd restarting, say) while the job goes on is followed again ("following it again" in the
   log). Until multipass can answer, the slot waits and asks again every minute; it never restores a slot on a guess,
   nor because GitHub no longer lists the runner, nor because a recovery turned its VM off: it asks the VM as it is
-  then. On Windows, when multipass can't say how a slot's VM is (Unknown, after a recovery), Hyper-V is asked, and a
-  VM that is off runs no runner.
+  then. On Windows, when multipass can't say how a slot's VM is (Unknown, or `multipass list` failing, as a
+  recovery can leave it), Hyper-V is asked, and a VM that is off runs no runner.
 - A slot that multipass reports Unknown, Suspended or Starting, as a multipassd recovery on Windows can leave it, or
   one that doesn't stop gracefully, is forced off (`multipass stop --force`, Multipass 1.14 or later) before it's
   restored. `build` never forces: the clean snapshot must come from a clean shutdown.

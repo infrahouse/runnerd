@@ -980,12 +980,8 @@ class Slot(threading.Thread):
                 if self.released:
                     return False
             try:
-                state = self.multipass.state(self.slot)
-                if state in (None, "Stopped"):
-                    return False
-                # Multipass can't say how the VM is (Unknown, as a recovery can leave it), but Hyper-V can: a VM that
-                # is off runs no runner.
-                if state != "Running" and self.multipass.hyperv and self.multipass.hyperv_state(self.slot) == "Off":
+                state = self._vm_state()
+                if state in (None, "Stopped", "Off"):
                     return False
                 if state != "Running":
                     raise MultipassError(f"{self.slot} is {state}")
@@ -1000,6 +996,32 @@ class Slot(threading.Thread):
                 )
                 self.killed.wait(RETRY_SECONDS)
         return False
+
+    def _vm_state(self) -> Optional[str]:
+        """
+        The slot's VM's state now, as multipass has it; on Windows, Off when multipass can't say and Hyper-V says the
+        VM is off. A recovery can leave multipass unable to say: it says Unknown of a VM the recovery turned off, and
+        its list fails every time after a recovery that couldn't start multipassd again. A VM that is off runs no
+        runner. Anything else Hyper-V says, or a Hyper-V that can't say either, decides nothing.
+
+        :return: Running, Stopped, Unknown, ...; Off, from Hyper-V only; or None when there is no such VM.
+        :raises MultipassError: when multipass list fails, and Hyper-V doesn't say the VM is off (or isn't asked).
+        """
+        try:
+            state = self.multipass.state(self.slot)
+        except MultipassError as error:
+            if not self.multipass.hyperv:
+                raise
+            try:
+                hyperv_state = self.multipass.hyperv_state(self.slot)
+            except MultipassError as hyperv_error:
+                raise MultipassError(f"{error}; {hyperv_error}") from error
+            if hyperv_state != "Off":
+                raise MultipassError(f"{error}; Hyper-V says {self.slot} is {hyperv_state}") from error
+            return "Off"
+        if state in (None, "Stopped", "Running") or not self.multipass.hyperv:
+            return state
+        return "Off" if self.multipass.hyperv_state(self.slot) == "Off" else state
 
 
 def build(config: Config, multipass: Multipass, force: bool) -> int:
