@@ -426,51 +426,22 @@ class Multipass:
         off in Hyper-V, start the service again, and wait for it to answer. Each slot whose VM is off then restores and
         boots it, and the VM takes an address on the switch's current subnet; a job that was running in it is lost.
         """
-        names = ", ".join(f"'{name}'" for name in self.recover_slots)
         LOG.warning("multipass is not answering: restarting multipassd with the slots' VMs turned off")
-        # Get-VM's and Stop-VM's errors don't stop PowerShell, and Start-Service can still succeed after them: the
-        # exit code doesn't say which VMs are off. So each VM is turned off on its own, and the script prints
-        # "off <name>" only once Hyper-V says that VM is Off; for any other, it says why on standard error.
-        script = (
-            "Get-Process -Name multipassd -ErrorAction SilentlyContinue | Stop-Process -Force; "
-            f"foreach ($name in @({names})) {{ "
-            "try { "
-            "if ((Get-VM -Name $name -ErrorAction Stop).State -ne 'Off') "
-            "{ Stop-VM -Name $name -TurnOff -Force -ErrorAction Stop }; "
-            "if ((Get-VM -Name $name -ErrorAction Stop).State -eq 'Off') { Write-Output \"off $name\" } "
-            'else { [Console]::Error.WriteLine("$name is not off") } '
-            '} catch { [Console]::Error.WriteLine("${name}: $_") } '
-            "}; "
-            "Start-Service -Name Multipass"
-        )
-        try:
-            result = subprocess.run(
-                [POWERSHELL, "-NoProfile", "-NonInteractive", "-Command", script],
-                stdin=subprocess.DEVNULL,
-                capture_output=True,
-                text=True,
-                errors="replace",
-                timeout=300,
-                check=False,
-            )
-        except (subprocess.TimeoutExpired, OSError) as error:
-            # The next timeouts bring the next recovery, RECOVER_INTERVAL_SECONDS from now.
-            LOG.error("recovering multipassd failed: %s", error)
-            return
-        reported = {line[len("off ") :].strip() for line in result.stdout.splitlines() if line.startswith("off ")}
-        turned_off = [name for name in self.recover_slots if name in reported]
+        # Three steps, so that a step that hangs or fails can't lose what the ones before it did: in particular, the
+        # VMs confirmed off still count, and the sessions still end, when the service doesn't start.
+        ended = powershell("Get-Process -Name multipassd -ErrorAction SilentlyContinue | Stop-Process -Force", 60)
+        if ended.returncode != 0:
+            # Turning the VMs off still helps: carry on.
+            LOG.error("ending multipassd failed (exit %s): %s", ended.returncode, ended.stderr.strip())
         # Counted before the sessions end, so that a slot whose session ends here knows its runner went with the VM
         # (see Slot._runner_still_runs).
+        turned_off = [name for name in self.recover_slots if self._turn_off(name)]
         with self.recovery_lock:
             for name in turned_off:
                 self.turned_off[name] = self.turned_off.get(name, 0) + 1
-        unconfirmed = [name for name in self.recover_slots if name not in reported]
+        unconfirmed = [name for name in self.recover_slots if name not in turned_off]
         if unconfirmed:
-            LOG.warning(
-                "could not confirm that %s turned off (%s): their slots ask their runners as usual",
-                ", ".join(unconfirmed),
-                result.stderr.strip(),
-            )
+            LOG.warning("%s not confirmed off: their slots ask their runners as usual", ", ".join(unconfirmed))
         # A runner's multipass exec session doesn't end on its own when its VM is turned off: its slot would wait on it
         # forever and never serve again. Ending every session lets each slot ask whether its runner still runs: one
         # whose VM is off deregisters its runner, restores and boots the VM, and registers a new one; one whose VM is
@@ -480,8 +451,10 @@ class Multipass:
         for session in sessions:
             if session.poll() is None:
                 session.kill()
-        if result.returncode != 0:
-            LOG.error("restarting multipassd failed (exit %d): %s", result.returncode, result.stderr.strip())
+        started = powershell("Start-Service -Name Multipass", 120)
+        if started.returncode != 0:
+            # The next timeouts bring the next recovery, RECOVER_INTERVAL_SECONDS from now.
+            LOG.error("restarting multipassd failed (exit %s): %s", started.returncode, started.stderr.strip())
             return
         # Not through run(): a timeout here must not count toward another recovery.
         deadline = time.monotonic() + 300
@@ -503,6 +476,28 @@ class Multipass:
                 LOG.info("multipassd doesn't answer yet")
             time.sleep(10)
         LOG.error("multipassd still doesn't answer after the restart")
+
+    def _turn_off(self, name: str) -> bool:
+        """
+        Windows: turns the slot's VM off in Hyper-V, if it isn't off already.
+
+        Get-VM's and Stop-VM's errors don't stop PowerShell by default, so its exit code alone wouldn't say: the
+        script prints "off" only once Get-VM says the VM is Off.
+
+        :param name: the slot.
+        :return: True once Hyper-V says the VM is Off, even if PowerShell then hung or failed; False when the VM
+            couldn't be turned off or asked, which is logged.
+        """
+        script = (
+            "$ErrorActionPreference = 'Stop'; "
+            f"if ((Get-VM -Name '{name}').State -ne 'Off') {{ Stop-VM -Name '{name}' -TurnOff -Force }}; "
+            f"if ((Get-VM -Name '{name}').State -eq 'Off') {{ 'off' }} else {{ throw '{name} is not off' }}"
+        )
+        result = powershell(script, 120)
+        if "off" in result.stdout.split():
+            return True
+        LOG.warning("[%s] turning its VM off failed (exit %s): %s", name, result.returncode, result.stderr.strip())
+        return False
 
     def times_turned_off(self, name: str) -> int:
         """
@@ -790,6 +785,34 @@ class Multipass:
         with self.sessions_lock:
             self.sessions = [running for running in self.sessions if running.poll() is None] + [session]
         return session
+
+
+def powershell(script: str, timeout: int) -> subprocess.CompletedProcess:
+    """
+    Windows: runs a PowerShell script.
+
+    :param script: the script.
+    :param timeout: seconds until it's killed.
+    :return: the finished script, its output decoded. One that timed out or couldn't start has exit code None, the
+        output it gave until then, and what happened as its standard error.
+    """
+    argv = [POWERSHELL, "-NoProfile", "-NonInteractive", "-Command", script]
+    try:
+        return subprocess.run(
+            argv,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            errors="replace",
+            timeout=timeout,
+            check=False,
+        )
+    except subprocess.TimeoutExpired as error:
+        # The output until then: bytes on POSIX even in text mode, str on Windows.
+        output = error.stdout.decode(errors="replace") if isinstance(error.stdout, bytes) else error.stdout or ""
+        return subprocess.CompletedProcess(argv, None, output, f"took over {timeout} s")
+    except OSError as error:
+        return subprocess.CompletedProcess(argv, None, "", f"could not run PowerShell: {error}")
 
 
 def on_ac_power() -> bool:

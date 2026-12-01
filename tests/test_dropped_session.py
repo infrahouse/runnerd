@@ -324,26 +324,36 @@ def test_sessions_run_the_script(monkeypatch):
     assert started == [prefix + ["run", "encoded-jit-config"], prefix + ["follow"]]
 
 
-@pytest.mark.parametrize("returncode", [0, 1])
-def test_recovery_counts_only_vms_confirmed_off(cli, caplog, returncode):
+@pytest.mark.parametrize("after_off", ["exits", "hangs"])
+def test_recovery_counts_only_vms_confirmed_off(cli, caplog, after_off):
     """
-    recover() counts a slot's VM as turned off only when its script reports it Off, then ends every runner's
-    session, so that each slot asks. A failed Start-Service (exit 1) doesn't undo VMs already off.
+    recover() counts a slot's VM as turned off only once its script says Off, and then even if PowerShell hangs after
+    saying so. It ends every runner's session, so that each slot asks, also when the service then fails to start.
     """
-    cli.powershell = subprocess.CompletedProcess(
-        [], returncode, "off windows-1\noff other\n", "windows-2: Hyper-V was unable to find a virtual machine"
-    )
+
+    def answer(script: str) -> subprocess.CompletedProcess:
+        if "Get-VM -Name 'windows-1'" in script:
+            if after_off == "hangs":
+                raise subprocess.TimeoutExpired("powershell", 120, output=b"off\r\n")
+            return subprocess.CompletedProcess([], 0, "off\r\n", "")
+        if "Get-VM -Name 'windows-2'" in script:
+            return subprocess.CompletedProcess([], 1, "", "Hyper-V was unable to find a virtual machine")
+        if "Start-Service" in script:
+            raise subprocess.TimeoutExpired("powershell", 120)
+        return subprocess.CompletedProcess([], 0, "", "")
+
+    cli.powershell = answer
     multipass = Multipass("multipass", recover_slots=["windows-1", "windows-2"])
     session = FakeProcess([], 0)
     session.poll = lambda: None
     multipass.sessions = [session]
     multipass.recover()
     assert (multipass.times_turned_off("windows-1"), multipass.times_turned_off("windows-2")) == (1, 0)
-    assert multipass.times_turned_off("other") == 0
     assert session.killed
-    assert "could not confirm that windows-2 turned off" in caplog.text
-    assert ("restarting multipassd failed (exit 1)" in caplog.text) is (returncode == 1)
-    assert "'windows-1', 'windows-2'" in cli.scripts[0]
+    assert "windows-2 not confirmed off" in caplog.text
+    assert "restarting multipassd failed (exit None): took over 120 s" in caplog.text
+    assert ["Stop-Process" in cli.scripts[0], "Start-Service" in cli.scripts[-1]] == [True, True]
+    assert not cli.commands("list"), "multipassd isn't waited for when its service didn't start"
 
 
 def run_script(tmp_path, *args: str, env: Optional[dict] = None) -> subprocess.CompletedProcess:

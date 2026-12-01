@@ -40,8 +40,8 @@ class FakeMultipassCLI:
     stop a Running one either (an unresponsive VM, say). A command word in failures fails with the exit code and
     message given there; list_stdout, when set, replaces list's output.
 
-    It answers runnerd's PowerShell scripts too (Windows), with powershell's exit code and output, and records each
-    script in scripts.
+    It answers runnerd's PowerShell scripts too (Windows), with what powershell, a function of the script, returns or
+    raises, and records each script in scripts.
     """
 
     def __init__(self) -> None:
@@ -54,7 +54,9 @@ class FakeMultipassCLI:
         self.exec_stdout = ""
         self.refuse_graceful_stop = False
         self.scripts: List[str] = []
-        self.powershell = subprocess.CompletedProcess([], 0, "", "")
+        self.powershell: Callable[[str], subprocess.CompletedProcess] = lambda _script: subprocess.CompletedProcess(
+            [], 0, "", ""
+        )
 
     def commands(self, word: str) -> List[List[str]]:
         """
@@ -75,9 +77,8 @@ class FakeMultipassCLI:
         """
         if argv[0] == runnerd.POWERSHELL:
             self.scripts.append(argv[-1])
-            return subprocess.CompletedProcess(
-                argv, self.powershell.returncode, self.powershell.stdout, self.powershell.stderr
-            )
+            answer = self.powershell(argv[-1])
+            return subprocess.CompletedProcess(argv, answer.returncode, answer.stdout, answer.stderr)
         args = list(argv[1:])
         self.calls.append(args)
         self.options.append(kwargs)

@@ -125,7 +125,7 @@ def test_recovery_without_powershell_is_logged(caplog, monkeypatch):
     monkeypatch.setattr(runnerd.subprocess, "run", hang)
     with caplog.at_level(logging.ERROR, logger="runnerd"):
         Multipass("multipass", recover_slots=["windows-1"]).recover()
-    assert "recovering multipassd failed" in caplog.text
+    assert "restarting multipassd failed" in caplog.text
 
 
 class FakeBuildMultipass:
