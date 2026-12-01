@@ -276,6 +276,9 @@ class ScriptDirectory:
     """
     The host directory holding RUNNER_SCRIPT, with Unix line endings, for multipass transfer. The first runner that
     needs it makes it, and runnerd removes it on its way out (close()); build, status and destroy make none.
+
+    Multipass.runner() transfers the script by its relative name, from this directory: a Windows path's drive letter
+    would read as an instance name.
     """
 
     def __init__(self) -> None:
@@ -458,11 +461,11 @@ class Multipass:
         with self.recovery_lock:
             for name in turned_off:
                 self.turned_off[name] = self.turned_off.get(name, 0) + 1
-        still_on = [name for name in self.recover_slots if name not in reported]
-        if still_on:
+        unconfirmed = [name for name in self.recover_slots if name not in reported]
+        if unconfirmed:
             LOG.warning(
                 "could not confirm that %s turned off (%s): their slots ask their runners as usual",
-                ", ".join(still_on),
+                ", ".join(unconfirmed),
                 result.stderr.strip(),
             )
         # A runner's multipass exec session doesn't end on its own when its VM is turned off: its slot would wait on it
@@ -1170,14 +1173,15 @@ class Pool:
             slot.start()
         was_on_ac = True
         while True:
+            # Two signals that came at once still drain first: idle runners are released in the background.
+            if self.signals and not self.draining.is_set():
+                LOG.info("signal %d: draining (busy runners finish their job; again to stop now)", self.signals[0])
+                self.drain()
             if len(self.signals) >= 2:
                 busy = [slot.slot for slot in self.slots if slot.is_alive()]
                 LOG.info("signal %d: stopping now, without waiting for %s", self.signals[1], ", ".join(busy) or "-")
                 self.stop_now()
                 break
-            if self.signals and not self.draining.is_set():
-                LOG.info("signal %d: draining (busy runners finish their job; again to stop now)", self.signals[0])
-                self.drain()
             crashed = self.crashed()
             if crashed and not self.failed:
                 LOG.error("%s stopped on an unexpected error: draining, to exit and be restarted", ", ".join(crashed))

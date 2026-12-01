@@ -170,8 +170,7 @@ def test_release_idle_goes_on_past_a_github_error(pools):
 
 def test_two_signals_during_the_quiet_wait_stop_at_once(monkeypatch, make_pool):
     """
-    Two signals while serve() waits out its 30 s between power checks stop it at once: it doesn't finish the wait,
-    nor drain first.
+    Two signals while serve() waits out its 30 s between power checks stop it at once: it doesn't finish the wait.
     """
     monkeypatch.setattr(runnerd, "POWER_POLL_SECONDS", 30)
     pool, serving, result = make_pool({"drains_promptly": False})
@@ -181,7 +180,8 @@ def test_two_signals_during_the_quiet_wait_stop_at_once(monkeypatch, make_pool):
     serving.join(timeout=5)
     assert result == {"code": 0}
     assert time.monotonic() - began < 1
-    assert pool.slots[0].calls[-1] == "kill"
+    assert pool.draining.is_set()
+    assert "kill" in pool.slots[0].calls
 
 
 def test_releasing_on_battery_doesnt_hold_up_a_stop(monkeypatch, make_pool):
