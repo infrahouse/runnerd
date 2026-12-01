@@ -306,8 +306,8 @@ What runnerd does on its own, and logs:
 - At start, runnerd removes this host's runners from an earlier run (named `<host>-<slot>-<8 hex>`), which a run that
   was stopped at once, crashed or lost power left registered. One that GitHub doesn't report busy goes at once, online
   or offline, so that no job reaches it before its slot is restored. A busy one goes once runnerd has restored its
-  slot, which ends it, or once GitHub no longer reports it busy. GitHub can refuse to remove a runner that it still
-  reports busy (it answers 422), even after its slot is restored: runnerd then tries again every minute. Once it has
+  slot, which ends it, or once GitHub no longer reports it busy. If GitHub refuses a removal, or doesn't answer,
+  runnerd logs it and tries again a minute later, or as soon as a slot is restored; no slot waits for it. Once it has
   removed every leftover it found, runnerd asks GitHub again, and stops when GitHub lists none. If GitHub can't be
   reached at start, runnerd asks again every minute, and leaves alone the runners it has registered by then. A drain
   stops the removal; the next start takes it up again.
@@ -368,13 +368,17 @@ folders.
    /bin/launchctl bootout "gui/$(/usr/bin/id -u)/com.infrahouse.runnerd"
    ```
 
-   On Windows, `schtasks /End` stops runnerd at once, and a job in progress fails. First check that the host's
-   runners are idle: the organization's settings list them, with their status, under Actions → Runners. Then, in an
-   elevated PowerShell, stop runnerd and turn the slots' VMs off. A stopped runnerd leaves its runners registered and
-   listening in the slots; turning the slots off keeps GitHub from handing one of them a job that the next start would
-   kill. Hyper-V turns them off rather than `multipass stop` shutting them down: the next start restores every slot
-   from its clean snapshot, so a clean shutdown buys nothing, and `multipass stop` hangs when multipassd does (see
-   step 4):
+   Past the 600 s, launchd kills runnerd. A job still running then goes on in its slot, unwatched, until the slot is
+   rebuilt (step 4) or restored by the start in step 5, and its runner stays registered until that start removes it
+   (see What runnerd does on its own).
+
+   On Windows, `schtasks /End` stops runnerd at once, without a drain, and turning the slots off then fails a job in
+   progress. First check that the host's runners are idle: the organization's settings list them, with their status,
+   under Actions → Runners. Then, in an elevated PowerShell, stop runnerd and turn the slots' VMs off. A stopped
+   runnerd leaves its runners registered and listening in the slots; turning the slots off keeps GitHub from handing
+   one of them a job that the next start would kill. Hyper-V turns them off rather than `multipass stop` shutting them
+   down: the next start restores every slot from its clean snapshot (or, with `reset: "relaunch"`, launches it anew)
+   before it serves, so a clean shutdown buys nothing, and `multipass stop` hangs when multipassd does (see step 4):
 
    ```powershell
    & {
@@ -388,8 +392,9 @@ folders.
    }
    ```
 
-   GitHub shows those runners offline a minute or two later. They take no jobs, and a later start of runnerd removes
-   them, if GitHub hasn't already.
+   GitHub shows those runners offline a minute or two later, and they take no jobs. The start in step 5 removes them
+   at once: at start, runnerd removes an idle runner from an earlier run whether GitHub shows it online or offline
+   (see What runnerd does on its own).
 
 3. Pull:
 
@@ -432,10 +437,11 @@ folders.
    & $python C:\runnerd\runnerd.py build --force --config C:\runnerd\windows.json
    ```
 
-   On Windows, `run` brings back a multipassd that stopped answering, but `build` doesn't. Hyper-V
-   moves its Default Switch to a new subnet now and then, and multipassd then waits for the slots on the old one:
-   every multipass command hangs, `multipass list` included. With the slots' VMs off (step 2), end multipassd and
-   start the service again, in an elevated PowerShell, before you build:
+   On Windows, `run` brings back a multipassd that stopped answering, at start and while it serves (see What runnerd
+   does on its own), but `build` doesn't. Hyper-V moves its Default Switch to a new subnet now and then, and
+   multipassd then waits for the slots on the old one: every multipass command hangs, `multipass list` included. With
+   the slots' VMs off (step 2), end multipassd and start the service again, in an elevated PowerShell, before you
+   build:
 
    ```powershell
    Get-Process -Name multipassd -ErrorAction SilentlyContinue | Stop-Process -Force
@@ -443,7 +449,11 @@ folders.
    & 'C:\Program Files\Multipass\bin\multipass.exe' list
    ```
 
-   The service starts again any slot it had as running when it ended; `build --force` and `run` take care of that.
+   The service starts again any slot it had as running when it ended, so multipass may report a slot Running or
+   Unknown, not only Stopped. `build --force` deletes each slot that exists and launches it anew. A start of `run`,
+   before a slot serves, leaves it as it is if it's Stopped, stops it if it's Running (forcing it off if it doesn't
+   stop gracefully), and forces it off if it's Unknown; then it restores the slot's clean snapshot. With
+   `reset: "relaunch"`, the start deletes and relaunches each slot instead.
 
 5. Start runnerd, and check that every slot registers a runner and reports `Listening for Jobs`:
 
