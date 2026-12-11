@@ -16,12 +16,19 @@ from conftest import FakeMultipassCLI
 
 import runnerd
 from runnerd import (
+    BUILD_LIST_SECONDS,
+    BUILD_SNAPSHOT_SECONDS,
+    BUILD_STOP_SECONDS,
     DIAGNOSE_SECONDS,
     LAUNCH_BUDGET_SECONDS,
     LAUNCH_REPORT_SECONDS,
     LAUNCH_STEP_SECONDS,
     LAUNCH_TIMEOUT_SECONDS,
+    MULTIPASS_TIMEOUT_SECONDS,
     PURGE_SECONDS,
+    RETRY_BUDGET_SECONDS,
+    SNAPSHOT_TIMEOUT_SECONDS,
+    STOP_TIMEOUT_SECONDS,
     Build,
     Config,
     Multipass,
@@ -70,15 +77,22 @@ class FakeSlots:
         cli.programs[PS] = self.ps
         cli.programs[JOURNALCTL] = self.journalctl
 
-    def build(self, config_file: str, budget: Optional[int] = LAUNCH_BUDGET_SECONDS) -> int:
+    def build(self, config_file: str, force: bool = False) -> int:
         """
-        Builds the config's slots, as build does on Linux (with a budget) or on Mac and Windows (without).
+        Builds the config's slots, as build does on Linux: every wait bounded, and a hang retried.
 
         :param config_file: the host's config.
-        :param budget: the launch budget.
+        :param force: whether a slot that exists is deleted and built again.
         :return: build's exit code.
         """
-        return Build(Config(config_file), Multipass("multipass"), False, budget).run()
+        return Build(Config(config_file), Multipass("multipass"), force, True).run()
+
+    def timeouts(self, word: str) -> List[float]:
+        """
+        :param word: a multipass command, such as stop.
+        :return: the timeout of each of its calls, in order.
+        """
+        return [self.cli.options[number]["timeout"] for number, call in enumerate(self.cli.calls) if call[0] == word]
 
     def exec(self, args: List[str]) -> Answer:
         """
@@ -226,10 +240,13 @@ def test_a_second_hang_fails_the_build_and_names_the_slot(slots, cli, config_pat
     assert "failed: mac-2" in caplog.text
 
 
-def test_a_slot_that_hangs_twice_fails_well_before_30_minutes(slots, cli, config_path, caplog):
+@pytest.mark.parametrize("force", [False, True])
+def test_a_slot_that_hangs_twice_fails_within_25_minutes(slots, cli, config_path, caplog, force):
     """
-    Every wait on a hung slot's way takes all of its bound: both launches hang, every command that looks into the
-    slot doesn't answer, and each delete takes all but a second of its time. build still fails within 24 minutes.
+    Every wait on a hung slot's way takes all of its bound: the list before the first launch takes all but a second
+    of its time, and so does, with --force over the slot, its delete; both launches hang; every command that looks
+    into the slot doesn't answer; and each delete after a hang takes all but a second of its time. build still fails
+    within 25 minutes.
     """
 
     def seconds(argv: List[str]) -> float:
@@ -240,16 +257,48 @@ def test_a_slot_that_hangs_twice_fails_well_before_30_minutes(slots, cli, config
         )
         if looks_into:
             return math.inf
+        if argv[1:2] == ["list"]:
+            return BUILD_LIST_SECONDS - 1
         return PURGE_SECONDS - 1 if argv[1:3] == ["delete", "--purge"] else 0.0
 
+    if force:
+        cli.instances["mac-1"] = "Stopped"
     slots.seconds = seconds
     slots.plan("mac-1", "hang", "hang")
     with caplog.at_level(logging.INFO, logger="runnerd"):
-        assert slots.build(config_path(slots=1)) == 1
-    assert cli.clock == 2 * (LAUNCH_BUDGET_SECONDS + 5 * DIAGNOSE_SECONDS + PURGE_SECONDS - 1)
-    assert cli.clock < 24 * 60
+        assert slots.build(config_path(slots=1), force=force) == 1
+    before = BUILD_LIST_SECONDS - 1 + (PURGE_SECONDS - 1 if force else 0)
+    first = LAUNCH_BUDGET_SECONDS + 5 * DIAGNOSE_SECONDS + PURGE_SECONDS - 1
+    second = RETRY_BUDGET_SECONDS + 5 * DIAGNOSE_SECONDS + PURGE_SECONDS - 1
+    assert cli.clock == before + first + second
+    assert cli.clock < 25 * 60
+    assert slots.launches() == ["mac-1", "mac-1"]
     assert "[mac-1] multipass list: no answer in 15 s" in caplog.text
     assert "failed: mac-1" in caplog.text
+
+
+def test_a_linux_build_bounds_every_wait(slots, cli, config_path):
+    """
+    With --force over slots that exist and one hang: each list gets BUILD_LIST_SECONDS, each delete PURGE_SECONDS,
+    each stop BUILD_STOP_SECONDS, each snapshot BUILD_SNAPSHOT_SECONDS; the first launches LAUNCH_BUDGET_SECONDS and
+    the second RETRY_BUDGET_SECONDS, multipass being told LAUNCH_REPORT_SECONDS less.
+    """
+    cli.instances.update({"mac-1": "Stopped", "mac-2": "Stopped"})
+    slots.plan("mac-2", "hang")
+    assert slots.build(config_path(), force=True) == 0
+    assert {
+        cli.options[number]["timeout"]
+        for number, call in enumerate(cli.calls)
+        if call[:3] == ["list", "--format", "json"]
+    } == {BUILD_LIST_SECONDS}
+    assert slots.timeouts("delete") == [PURGE_SECONDS] * 3
+    assert slots.timeouts("stop") == [BUILD_STOP_SECONDS] * 2
+    assert slots.timeouts("snapshot") == [BUILD_SNAPSHOT_SECONDS] * 2
+    assert slots.timeouts("launch") == [LAUNCH_BUDGET_SECONDS] * 2 + [RETRY_BUDGET_SECONDS]
+    told = [call[call.index("--timeout") + 1] for call in cli.commands("launch")]
+    assert told == [str(LAUNCH_BUDGET_SECONDS - LAUNCH_REPORT_SECONDS)] * 2 + [
+        str(RETRY_BUDGET_SECONDS - LAUNCH_REPORT_SECONDS)
+    ]
 
 
 @pytest.mark.parametrize(
@@ -364,26 +413,31 @@ def test_a_delete_that_fails_when_list_cant_answer_is_named(slots, cli, config_p
     assert "delete it (multipass delete --purge mac-1) before the next build" in caplog.text
 
 
+@pytest.mark.parametrize("force", [False, True])
 @pytest.mark.parametrize("platform", ["darwin", "win32"])
-def test_build_on_mac_and_windows_is_as_before(slots, cli, config_path, caplog, monkeypatch, platform):
+def test_build_on_mac_and_windows_is_as_before(slots, cli, config_path, monkeypatch, platform, force):
     """
-    On Mac and Windows, multipass launch and cloud-init get LAUNCH_TIMEOUT_SECONDS as before, and a hang is a failure:
-    the slot isn't looked into, deleted, or launched again.
+    On Mac and Windows, every command has the time it had before: multipass launch and cloud-init
+    LAUNCH_TIMEOUT_SECONDS, a list MULTIPASS_TIMEOUT_SECONDS, a stop STOP_TIMEOUT_SECONDS, a snapshot
+    SNAPSHOT_TIMEOUT_SECONDS, and --force's delete a list and 600 s. A hang is a failure: the slot isn't looked into,
+    deleted, or launched again.
     """
     monkeypatch.setattr(runnerd.sys, "platform", platform)
+    if force:
+        cli.instances.update({"mac-1": "Stopped", "mac-2": "Stopped"})
     slots.plan("mac-2", "hang")
-    with caplog.at_level(logging.INFO, logger="runnerd"):
-        assert build(Config(config_path()), Multipass("multipass"), False) == 1
+    assert build(Config(config_path()), Multipass("multipass"), force) == 1
     assert slots.launches().count("mac-2") == 1
-    assert cli.commands("delete") == []
     assert cli.program_calls == []
     launch = cli.commands("launch")[0]
     assert launch[launch.index("--timeout") + 1] == str(LAUNCH_TIMEOUT_SECONDS)
-    assert {cli.options[number]["timeout"] for number, call in enumerate(cli.calls) if call[0] == "launch"} == {
-        LAUNCH_TIMEOUT_SECONDS + 60
-    }
+    assert set(slots.timeouts("launch")) == {LAUNCH_TIMEOUT_SECONDS + 60}
     assert cli.options[slots.index("exec", "mac-1", "--", "cloud-init", "status", "--wait")]["timeout"] == 1800
-    assert "[mac-2] build failed" in caplog.text
+    assert set(slots.timeouts("list")) == {MULTIPASS_TIMEOUT_SECONDS}
+    assert slots.timeouts("stop") == [STOP_TIMEOUT_SECONDS]
+    assert slots.timeouts("snapshot") == [SNAPSHOT_TIMEOUT_SECONDS]
+    assert slots.timeouts("delete") == ([600, 600] if force else [])
+    assert cli.instances["mac-2"] == "Starting"
 
 
 def test_build_on_linux_retries_a_hang(slots, config_path, monkeypatch):

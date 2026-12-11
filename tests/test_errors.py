@@ -150,7 +150,7 @@ class FakeBuildMultipass:
     def __init__(self, launch_failures: dict):
         self.launch_failures = launch_failures
 
-    def state(self, _name):
+    def state(self, _name, _timeout=None):
         """No slot exists yet."""
         return None
 
@@ -159,10 +159,10 @@ class FakeBuildMultipass:
         if name in self.launch_failures:
             raise self.launch_failures[name]
 
-    def stop(self, _name):
+    def stop(self, _name, **_timeouts):
         """Nothing to stop."""
 
-    def snapshot(self, _name):
+    def snapshot(self, _name, **_timeouts):
         """Nothing to snapshot."""
 
 
