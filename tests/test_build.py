@@ -362,6 +362,27 @@ def test_what_build_logs_about_a_hung_launch(slots, cli, config_path, caplog):
     )
 
 
+@pytest.mark.parametrize("program", [PS, JOURNALCTL])
+def test_a_program_the_diagnosis_cant_run_is_logged_and_the_slot_still_built(slots, cli, config_path, caplog, program):
+    """
+    ps or journalctl missing: the log says so, the rest of the diagnosis is there, and the slot is still deleted and
+    built again.
+    """
+
+    def missing(_args: List[str]) -> Answer:
+        raise FileNotFoundError(2, "No such file or directory", program)
+
+    cli.programs[program] = missing
+    slots.plan("mac-2", "hang")
+    with caplog.at_level(logging.INFO, logger="runnerd"):
+        assert slots.build(config_path()) == 0
+    assert f"could not run {program}" in caplog.text
+    assert "[mac-2] multipass info mac-2 (exit 0)" in caplog.text
+    assert "[mac-2] cloud-init in it (exit 0)" in caplog.text
+    assert slots.index("delete", "--purge", "mac-2") >= 0
+    assert slots.launches().count("mac-2") == 2
+
+
 def test_a_delete_that_hangs_leaves_the_slot_named_and_not_built_again(slots, cli, config_path, caplog):
     """
     A delete --purge that doesn't finish in PURGE_SECONDS: the log says the slot may be half-deleted, and what to run;
