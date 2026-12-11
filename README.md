@@ -365,6 +365,15 @@ What runnerd does on its own, and logs:
 - A slot that multipass reports Unknown, Suspended or Starting, as a multipassd recovery on Windows can leave it, or
   one that doesn't stop gracefully, is forced off (`multipass stop --force`, Multipass 1.14 or later) before it's
   restored. `build` never forces: the clean snapshot must come from a clean shutdown.
+- On Linux, `build` gives each slot's launch, cloud-init and ready check 480 s in all. On EC2, one launch in 24 hung
+  with the host idle, and building that slot again alone worked. So a slot whose launch hangs past the 480 s is
+  looked into in the log (`multipass list` and `info`, its qemu process, what multipassd's journal says about it,
+  cloud-init's status if the slot answers), deleted, and built again once the other slots are done. If it hangs
+  again, `build` deletes it, names it, and exits 1, within 24 minutes. Only a hang is tried again: a launch that
+  fails (a cloud-init error, no ready marker, a wrong fingerprint on Docker's key) fails the build as before, and the
+  log has its cause. If the delete fails or takes over 120 s, the log says the slot may be left half-deleted: delete
+  it (`/snap/bin/multipass delete --purge <slot>`) before the next `build`, which takes a slot that exists for built.
+  On the Mac and Windows, a launch still gets 30 minutes, and a hang fails the build.
 - If a slot stops on an error runnerd can't retry, `run` drains the other slots and exits 1, with the traceback in
   the log; launchd or the scheduled task starts it again.
 
