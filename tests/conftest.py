@@ -32,7 +32,7 @@ def fixture_config_path(tmp_path) -> Callable[..., str]:
     return write
 
 
-class FakeMultipassCLI:
+class FakeMultipassCLI:  # pylint: disable=too-many-instance-attributes
     """
     Answers the subprocess.run calls runnerd.Multipass makes, from a dict of instances and their states.
 
@@ -43,7 +43,12 @@ class FakeMultipassCLI:
     arguments: as the rest of a VM (its boot, its files) would answer it, say.
 
     It answers runnerd's PowerShell scripts too (Windows), with what powershell, a function of the script, returns or
-    raises, and records each script in scripts.
+    raises, and records each script in scripts. Another program in programs (ps, journalctl), by its path, is answered
+    by its function, from its arguments, and recorded in program_calls.
+
+    Time passes only as the commands take it: takes, a function of a command's whole argv and its timeout, says how
+    many seconds the command takes (none by default), and one that takes its timeout or longer hangs. clock adds up the
+    seconds taken, a hung command's timeout included: a test can make it runnerd's time.monotonic.
     """
 
     def __init__(self) -> None:
@@ -61,6 +66,10 @@ class FakeMultipassCLI:
         self.powershell: Callable[[str], subprocess.CompletedProcess] = lambda _script: subprocess.CompletedProcess(
             [], 0, "", ""
         )
+        self.programs: Dict[str, Callable[[List[str]], Tuple[int, str, str]]] = {}
+        self.program_calls: List[List[str]] = []
+        self.takes: Callable[[List[str], Optional[float]], float] = lambda _argv, _timeout: 0.0
+        self.clock = 0.0
 
     def commands(self, word: str) -> List[List[str]]:
         """
@@ -84,11 +93,21 @@ class FakeMultipassCLI:
             answer = self.powershell(argv[-1])
             return subprocess.CompletedProcess(argv, answer.returncode, answer.stdout, answer.stderr)
         args = list(argv[1:])
-        self.calls.append(args)
-        self.options.append(kwargs)
-        if args[0] in self.hanging:
-            raise subprocess.TimeoutExpired(argv, kwargs.get("timeout"))
-        code, stdout, stderr = self.answer(args)
+        if argv[0] in self.programs:
+            self.program_calls.append(list(argv))
+        else:
+            self.calls.append(args)
+            self.options.append(kwargs)
+        timeout = kwargs.get("timeout")
+        took = self.takes(list(argv), timeout)
+        if (argv[0] not in self.programs and args[0] in self.hanging) or (timeout is not None and took >= timeout):
+            self.clock += timeout or 0
+            raise subprocess.TimeoutExpired(argv, timeout)
+        self.clock += took
+        if argv[0] in self.programs:
+            code, stdout, stderr = self.programs[argv[0]](args)
+        else:
+            code, stdout, stderr = self.answer(args)
         if not kwargs.get("text"):
             # runnerd reads multipass's output as bytes, as subprocess gives it without text=True.
             return subprocess.CompletedProcess(argv, code, stdout.encode(), stderr.encode())
