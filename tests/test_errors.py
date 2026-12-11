@@ -154,7 +154,7 @@ class FakeBuildMultipass:
         """No slot exists yet."""
         return None
 
-    def launch(self, name, _config):
+    def launch(self, name, _config, _budget=None):
         """Raises the exception launch_failures gives the slot, if any."""
         if name in self.launch_failures:
             raise self.launch_failures[name]
