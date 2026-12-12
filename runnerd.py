@@ -37,7 +37,7 @@ import urllib.error
 import urllib.request
 import uuid
 from types import FrameType, TracebackType
-from typing import Dict, Iterator, List, Optional, Set, Tuple, Type
+from typing import Callable, Dict, Iterator, List, Optional, Set, Tuple, Type
 
 API_URL = "https://api.github.com"
 SNAPSHOT = "clean"
@@ -115,7 +115,44 @@ SLOT_POLL_SECONDS = 30
 DRAIN_POLL_SECONDS = 1
 # A multipass command that doesn't say otherwise gets this long; past it, it's killed and the slot retries.
 MULTIPASS_TIMEOUT_SECONDS = 120
+# Mac and Windows, and run's relaunch: multipass launch gets this long, and so does cloud-init after it.
 LAUNCH_TIMEOUT_SECONDS = 1800
+# Linux, build: a slot's launch, cloud-init and ready check share this many seconds; past it, the launch has hung, and
+# build deletes the slot and builds it again (see Build). Sized from the EC2 builds of 2026-12-11: 3 slots at once took
+# 260 to 275 s and 6 took 332 to 365 s, each in all (launch, stop and snapshot), about 30 s more per slot building at
+# once. multipass launch gets 450 s of it (see LAUNCH_REPORT_SECONDS): 85 s more than the slowest of those builds took
+# in all, room for 2 or 3 more slots at once.
+LAUNCH_BUDGET_SECONDS = 480
+# Linux, build: the slots whose launch hung are launched again with this budget, once the other slots are done: alone,
+# or with the few that hung with them. 3 slots at once were built in 260 to 275 s in all; multipass launch gets 330 s.
+RETRY_BUDGET_SECONDS = 360
+# Linux, build: the other waits of a slot's build, bounded so that a slot that hangs twice fails within 25 minutes (see
+# Build): the multipass list before a slot's first launch, the stop, and the snapshot. On EC2 a slot's whole build took
+# 365 s at most, the launch (apt, Docker, the runner, the images) most of it. There is no list before the stop: a
+# list asks every running instance for its addresses, so beside a slot whose launch hangs it waits on that slot, and
+# the lists of the slots that launched together queue behind it and each other.
+BUILD_LIST_SECONDS = 30
+BUILD_STOP_SECONDS = 90
+BUILD_SNAPSHOT_SECONDS = 90
+# multipass stop and snapshot, where nothing says otherwise: Mac and Windows, and run.
+STOP_TIMEOUT_SECONDS = 300
+SNAPSHOT_TIMEOUT_SECONDS = 600
+# multipass launch is told to give up this long before the budget runs out, so that it says what it was waiting for
+# before runnerd kills it.
+LAUNCH_REPORT_SECONDS = 30
+# The least cloud-init's status --wait and the ready check get after a launch that used up the budget.
+LAUNCH_STEP_SECONDS = 15
+# multipass launch's own --timeout ran out ("Timed out waiting for instance launch."), or multipassd's wait for the
+# instance did ("timed out waiting for initialization to complete").
+LAUNCH_TIMED_OUT = re.compile(r"timed out waiting for", re.IGNORECASE)
+# After a hang: each command that looks into the slot (Build._diagnose), and how much of its output the log gets.
+DIAGNOSE_SECONDS = 15
+DIAGNOSE_LINES = 12
+DIAGNOSE_LINE_LENGTH = 300
+# Linux, build: multipass delete --purge, after a hang (Build._purge), and with --force over a slot that exists.
+PURGE_SECONDS = 120
+# The Multipass snap's daemon, as systemd and its journal name it.
+MULTIPASSD_UNIT = "snap.multipass.multipassd"
 # A slot's stop, restore and start take this lock, so the multipass daemon is asked for one change at a time.
 LIFECYCLE = threading.Lock()
 RETRY_SECONDS = 60
@@ -138,6 +175,13 @@ class MultipassError(Exception):
     """
     A multipass command failed, timed out, or printed something runnerd can't read; or, on Windows, Hyper-V couldn't
     say how a slot's VM is. The slot retries.
+    """
+
+
+class MultipassTimeout(MultipassError):
+    """
+    A multipass command didn't finish in its time: runnerd killed it, or multipass gave up at its own --timeout. In a
+    launch, that is a hang, which build on Linux takes for one (see Build).
     """
 
 
@@ -350,7 +394,8 @@ class Multipass:
         :param stdin: the command's standard input, as bytes, so that Windows doesn't turn its line endings into CRLF;
             empty by default.
         :return: the finished command, its output decoded.
-        :raises MultipassError: when the command times out or can't start, or, with check, exits non-zero.
+        :raises MultipassTimeout: when the command times out.
+        :raises MultipassError: when the command can't start, or, with check, exits non-zero.
         """
         LOG.debug("multipass %s", " ".join(args))
         try:
@@ -358,7 +403,7 @@ class Multipass:
         except subprocess.TimeoutExpired as error:
             command = " ".join(args)
             self.timed_out()
-            raise MultipassError(f"multipass {command} took over {timeout} s; is multipassd responding?") from error
+            raise MultipassTimeout(f"multipass {command} took over {timeout} s; is multipassd responding?") from error
         except OSError as error:
             raise MultipassError(f"could not run {self.path}: {error}") from error
         with self.recovery_lock:
@@ -553,18 +598,19 @@ class Multipass:
             raise MultipassError(f"Hyper-V can't say how {name} is (exit {result.returncode}): {result.stderr.strip()}")
         return state
 
-    def states(self) -> Dict[str, str]:
+    def states(self, timeout: int = MULTIPASS_TIMEOUT_SECONDS) -> Dict[str, str]:
         """
         Every instance's state, by name, from multipass list.
 
         Not multipass info: when info fails, its exit code doesn't tell a missing instance from a multipassd that
         didn't answer, and runnerd must not take the one for the other. list fails only in the second case.
 
+        :param timeout: seconds until multipass list is killed.
         :return: the state (Running, Stopped, Unknown, ...) of each instance there is.
         :raises MultipassError: when multipass fails, times out, or prints something that isn't its JSON list: an
             instance missing from a list runnerd can't fully read may well exist.
         """
-        result = self.run("list", "--format", "json")
+        result = self.run("list", "--format", "json", timeout=timeout)
         try:
             instances = json.loads(result.stdout)["list"]
         except (ValueError, KeyError, TypeError) as error:
@@ -580,61 +626,89 @@ class Multipass:
             )
         return {instance["name"]: instance["state"] for instance in instances}
 
-    def state(self, name: str) -> Optional[str]:
+    def state(self, name: str, timeout: int = MULTIPASS_TIMEOUT_SECONDS) -> Optional[str]:
         """
         The instance's state.
 
         :param name: the instance.
+        :param timeout: seconds until multipass list is killed.
         :return: its state (Running, Stopped, ...), or None when there is no such instance.
         :raises MultipassError: when multipass can't say (see states()).
         """
-        return self.states().get(name)
+        return self.states(timeout).get(name)
 
-    def launch(self, name: str, config: Config) -> None:
+    def launch(self, name: str, config: Config, budget: Optional[int] = None) -> None:
         """
         Launches a slot from the config's cloud-init file, and waits until base.yaml's setup has finished in it.
 
+        Without a budget, multipass launch gets LAUNCH_TIMEOUT_SECONDS, and cloud-init as long again after it. With one
+        (build, on Linux), the launch, cloud-init's status --wait and the ready check share it: multipass launch is
+        killed when it runs out, and told to give up LAUNCH_REPORT_SECONDS before; the two steps after it get what is
+        left, at least LAUNCH_STEP_SECONDS each. The whole then ends within budget + 2 * LAUNCH_STEP_SECONDS.
+
         :param name: the slot.
         :param config: its image, size and cloud-init file.
+        :param budget: seconds for the launch, cloud-init and the ready check together; None for the bounds above.
+        :raises MultipassTimeout: when a step runs out of time, or multipass's own --timeout does: the launch hung.
         :raises MultipassError: when the launch or cloud-init fails, or the slot isn't ready after it.
         """
-        # Booting several slots at once can take Multipass well past the 120 s other commands get: wait as long as it
-        # does, and a little more.
-        self.run(
-            "launch",
-            config.image,
-            "--name",
-            name,
-            "--cpus",
-            str(config.cpus),
-            "--memory",
-            config.memory,
-            "--disk",
-            config.disk,
-            "--cloud-init",
-            config.cloud_init,
-            "--timeout",
-            str(LAUNCH_TIMEOUT_SECONDS),
-            timeout=LAUNCH_TIMEOUT_SECONDS + 60,
-        )
+        started = time.monotonic()
+        if budget is None:
+            # Booting several slots at once can take Multipass well past the 120 s other commands get: wait as long as
+            # it does, and a little more.
+            told, killed_at = LAUNCH_TIMEOUT_SECONDS, LAUNCH_TIMEOUT_SECONDS + 60
+        else:
+            told, killed_at = budget - LAUNCH_REPORT_SECONDS, budget
+        try:
+            self.run(
+                "launch",
+                config.image,
+                "--name",
+                name,
+                "--cpus",
+                str(config.cpus),
+                "--memory",
+                config.memory,
+                "--disk",
+                config.disk,
+                "--cloud-init",
+                config.cloud_init,
+                "--timeout",
+                str(told),
+                timeout=killed_at,
+            )
+        except MultipassError as error:
+            if not isinstance(error, MultipassTimeout) and LAUNCH_TIMED_OUT.search(str(error)):
+                raise MultipassTimeout(str(error)) from error
+            raise
         # launch returns once the instance is up; cloud-init's runcmd may still be running. status --wait exits 2
         # when cloud-init finished with recoverable errors (a deprecated key, say); the ready marker is what counts.
-        result = self.run("exec", name, "--", "cloud-init", "status", "--wait", check=False, timeout=1800)
+        result = self.run(
+            "exec",
+            name,
+            "--",
+            "cloud-init",
+            "status",
+            "--wait",
+            check=False,
+            timeout=self._time_left(started, budget, 1800),
+        )
         if result.returncode not in (0, 2):
             raise MultipassError(
                 f"cloud-init failed in {name} (exit {result.returncode}); its log: "
                 f"multipass exec {name} -- sudo tail -n 50 /var/log/cloud-init-output.log"
             )
-        self.check_ready(name)
+        self.check_ready(name, timeout=self._time_left(started, budget, MULTIPASS_TIMEOUT_SECONDS))
 
-    def check_ready(self, name: str) -> None:
+    def check_ready(self, name: str, timeout: int = MULTIPASS_TIMEOUT_SECONDS) -> None:
         """
         Checks that base.yaml's setup finished in the slot: it writes READY_MARKER last.
 
         :param name: the slot.
+        :param timeout: seconds until the check is killed.
         :raises MultipassError: when the marker isn't there, or the slot can't be asked.
         """
-        if self.run("exec", name, "--", "test", "-f", READY_MARKER, check=False).returncode != 0:
+        if self.run("exec", name, "--", "test", "-f", READY_MARKER, check=False, timeout=timeout).returncode != 0:
             raise MultipassError(
                 f"{name} has no {READY_MARKER}: base.yaml's setup didn't finish; its log: "
                 f"multipass exec {name} -- sudo tail -n 50 /var/log/cloud-init-output.log"
@@ -659,7 +733,7 @@ class Multipass:
             return
         if state == "Running":
             try:
-                self.run("stop", name, timeout=300)
+                self.run("stop", name, timeout=STOP_TIMEOUT_SECONDS)
                 return
             except MultipassError:
                 if not discard:
@@ -669,7 +743,7 @@ class Multipass:
             raise MultipassError(f"{name} is {state}: multipass stops only a Running instance gracefully")
         else:
             LOG.warning("[%s] is %s, which multipass doesn't stop gracefully: forcing it off", name, state)
-        self.run("stop", "--force", name, timeout=300)
+        self.run("stop", "--force", name, timeout=STOP_TIMEOUT_SECONDS)
 
     def start(self, name: str) -> None:
         """
@@ -680,14 +754,15 @@ class Multipass:
         """
         self.run("start", name, timeout=600)
 
-    def snapshot(self, name: str) -> None:
+    def snapshot(self, name: str, timeout: int = SNAPSHOT_TIMEOUT_SECONDS) -> None:
         """
         Takes the instance's clean snapshot, which reset() restores before every job. The instance must be stopped.
 
         :param name: the instance.
+        :param timeout: seconds until multipass snapshot is killed.
         :raises MultipassError: when the snapshot fails.
         """
-        self.run("snapshot", name, "--name", SNAPSHOT, timeout=600)
+        self.run("snapshot", name, "--name", SNAPSHOT, timeout=timeout)
 
     def configure_hyperv(self, name: str) -> None:
         """
@@ -881,6 +956,20 @@ class Multipass:
         """
         with self.sessions_lock:
             return self.slot_locks.setdefault(name, threading.Lock())
+
+    @staticmethod
+    def _time_left(started: float, budget: Optional[int], default: int) -> int:
+        """
+        The timeout of a step after multipass launch (see launch()).
+
+        :param started: when the launch started, by time.monotonic().
+        :param budget: the launch's budget, or None.
+        :param default: the step's timeout without a budget.
+        :return: default without a budget; with one, the seconds left of it, at least LAUNCH_STEP_SECONDS.
+        """
+        if budget is None:
+            return default
+        return max(LAUNCH_STEP_SECONDS, int(started + budget - time.monotonic()))
 
 
 def on_ac_power() -> bool:
@@ -1287,43 +1376,249 @@ class Slot(threading.Thread):
         return "Off" if self.multipass.hyperv_state(self.slot) == "Off" else state
 
 
-def build(config: Config, multipass: Multipass, force: bool) -> int:
+class Build:  # pylint: disable=too-few-public-methods
     """
-    Creates the slots from base.yaml, in parallel, and snapshots each one stopped.
+    build: launches every slot from the cloud-init file at once, and snapshots each one stopped.
 
-    :return: 0 when every slot is built (or already exists, without force), 1 otherwise.
+    Bounded (Linux), each launch has a budget (see Multipass.launch), and a slot whose launch hangs (MultipassTimeout)
+    is looked into (_diagnose) and deleted (_purge), and built again once the other slots are done: the slots that
+    hung, together, which in all but the rarest build is one slot alone. A second hang fails it. Only a hang is
+    retried: a launch that fails (a cloud-init error, no ready marker, a wrong fingerprint on Docker's key) stays a
+    failure, whose cause a retry would hide. Not bounded (Mac and Windows), a hang is a failure like any other, and
+    every command has the time it always had.
+
+    Bounded, every wait of the build has a bound, and they add up to under 25 minutes, whatever hangs:
+    - before a slot's first launch, a list (BUILD_LIST_SECONDS, 30 s) and, with --force over a slot that exists, its
+      delete (PURGE_SECONDS, 120 s): 150 s;
+    - a launch, cloud-init and the ready check: the budget + 2 * LAUNCH_STEP_SECONDS, 510 s; 390 s the second time;
+    - after a launch, the stop and the snapshot (90 + 90 s, and no list: see BUILD_LIST_SECONDS); after a hang, the
+      diagnosis (5 * DIAGNOSE_SECONDS) and the purge (PURGE_SECONDS + DIAGNOSE_SECONDS): 210 s at most either way.
+    The second round starts within 150 + 510 + 210 = 870 s of the start, a slot that hangs again is logged as not
+    built within 870 + 390 = 1260 s, and build returns within 1260 + 210 = 1470 s. Without --force, 120 s sooner.
     """
-    # A slot is built once its thread gets here: one that ended on an unexpected error never does.
-    built: List[str] = []
 
-    def build_one(name: str) -> None:
+    def __init__(self, config: Config, multipass: Multipass, force: bool, bounded: bool):
+        """
+        :param config: the host's settings.
+        :param multipass: the multipass CLI.
+        :param force: whether a slot that exists is deleted and built again.
+        :param bounded: whether each wait has the Linux bounds above, and a hang is retried.
+        """
+        self.config = config
+        self.multipass = multipass
+        self.force = force
+        self.bounded = bounded
+        if bounded:
+            self.list_timeout, self.snapshot_timeout = BUILD_LIST_SECONDS, BUILD_SNAPSHOT_SECONDS
+        else:
+            self.list_timeout, self.snapshot_timeout = MULTIPASS_TIMEOUT_SECONDS, SNAPSHOT_TIMEOUT_SECONDS
+        # The slots built, and those whose launch hung once and that were deleted, in the order their threads got
+        # there: a thread that ended on an unexpected error never gets to either.
+        self.built: List[str] = []
+        self.hung: List[str] = []
+
+    def run(self) -> int:
+        """
+        Builds the slots, then builds those whose launch hung again.
+
+        :return: 0 when every slot is built (or already exists, without force), 1 otherwise.
+        """
+        self._round(self.config.slot_names(), again=False)
+        if self.hung:
+            hung = [name for name in self.config.slot_names() if name in self.hung]
+            LOG.info("building %s again, now that the other slots are done", ", ".join(hung))
+            self._round(hung, again=True)
+        failures = [name for name in self.config.slot_names() if name not in self.built]
+        if failures:
+            LOG.error("failed: %s", ", ".join(failures))
+            return 1
+        return 0
+
+    def _build_one(self, name: str, again: bool) -> None:
+        """
+        Builds one slot, in a thread of its own: launches it, stops it, and snapshots it. A failure is logged.
+
+        :param name: the slot.
+        :param again: True when its launch hung once already, and the slot was deleted: a second hang fails it.
+        """
         try:
-            if multipass.state(name) is not None:
-                if not force:
+            if not again and self.multipass.state(name, self.list_timeout) is not None:
+                if not self.force:
                     LOG.info("[%s] exists; --force rebuilds it", name)
-                    built.append(name)
+                    self.built.append(name)
                     return
-                multipass.delete(name)
-            LOG.info("[%s] launching from %s", name, config.cloud_init)
-            multipass.launch(name, config)
-            multipass.stop(name)
-            if config.reset == "snapshot":
-                multipass.snapshot(name)
+                if self.bounded:
+                    # The list above found it: no second one, as Multipass.delete would make.
+                    self.multipass.run("delete", "--purge", name, timeout=PURGE_SECONDS)
+                else:
+                    self.multipass.delete(name)
+            LOG.info("[%s] launching from %s", name, self.config.cloud_init)
+            budget = (RETRY_BUDGET_SECONDS if again else LAUNCH_BUDGET_SECONDS) if self.bounded else None
+            try:
+                self.multipass.launch(name, self.config, budget)
+            except MultipassTimeout as error:
+                if not self.bounded:
+                    raise
+                self._hung(name, again, error)
+                return
+            if self.bounded:
+                # After a launch and a ready check that succeeded, the slot is Running; if it isn't, multipass stop says
+                # so itself. No list first (see BUILD_LIST_SECONDS).
+                self.multipass.run("stop", name, timeout=BUILD_STOP_SECONDS)
+            else:
+                self.multipass.stop(name)
+            if self.config.reset == "snapshot":
+                self.multipass.snapshot(name, timeout=self.snapshot_timeout)
             LOG.info("[%s] built", name)
-            built.append(name)
+            self.built.append(name)
         except MultipassError:
             LOG.exception("[%s] build failed", name)
 
-    threads = [threading.Thread(target=build_one, args=(name,)) for name in config.slot_names()]
-    for thread in threads:
-        thread.start()
-    for thread in threads:
-        thread.join()
-    failures = [name for name in config.slot_names() if name not in built]
-    if failures:
-        LOG.error("failed: %s", ", ".join(failures))
-        return 1
-    return 0
+    def _diagnose(self, name: str) -> None:
+        """
+        Logs what multipass and the host know about a slot whose launch hung, as SEC-91's test scripts did: multipass
+        list and info, the slot's qemu process, what multipassd's journal says about it, and cloud-init's status in it
+        if the slot answers. Each command gets DIAGNOSE_SECONDS; one that fails or doesn't answer is logged as such,
+        and the rest still run.
+
+        :param name: the slot.
+        """
+        path = self.multipass.path
+        self._report(name, "multipass list", [path, "list"])
+        self._report(name, f"multipass info {name}", [path, "info", name])
+        qemu = re.compile(f"qemu-system.*/instances/{re.escape(name)}/")
+        self._report(
+            name,
+            "its qemu process: PID, time since it started, CPU time, command",
+            ["/usr/bin/ps", "-eo", "pid=,etime=,time=,args="],
+            qemu.search,
+        )
+        # The slot's name, not followed by a digit: mac-1 isn't mac-10.
+        mentions = re.compile(re.escape(name) + r"(?!\d)")
+        self._report(
+            name,
+            "multipassd's journal about it, the last hour",
+            ["/usr/bin/journalctl", "--unit", MULTIPASSD_UNIT, "--output", "cat", "--no-pager", "--since=-1h"],
+            mentions.search,
+        )
+        self._report(name, "cloud-init in it", [path, "exec", name, "--", "cloud-init", "status", "--long"])
+
+    def _hung(self, name: str, again: bool, error: MultipassTimeout) -> None:
+        """
+        After the slot's launch hung: logs it, looks into it, deletes it, and, the first time, has run() build it again.
+
+        :param name: the slot.
+        :param again: whether its launch hung once already.
+        :param error: what hung.
+        :raises MultipassError: when the slot can't be deleted (see _purge): then it isn't built again.
+        """
+        if again:
+            LOG.error("[%s] the launch hung again (%s): not built", name, error)
+        else:
+            LOG.error(
+                "[%s] the launch hung (%s): deleting the slot, to build it again once the others are done", name, error
+            )
+        self._diagnose(name)
+        self._purge(name)
+        if not again:
+            self.hung.append(name)
+
+    def _purge(self, name: str) -> None:
+        """
+        Deletes and purges a slot whose launch hung: so that it can be launched again, or, after a second hang, so that
+        the next build doesn't take it for built. delete --purge gets PURGE_SECONDS. When it fails, one multipass list
+        (DIAGNOSE_SECONDS) says whether the slot is gone: a launch can hang before multipassd has created the instance,
+        and delete fails for one that doesn't exist.
+
+        :param name: the slot.
+        :raises MultipassError: when the slot may be left, whole or half-deleted. The log says so, and what to do.
+        """
+        todo = (
+            f"delete it (multipass delete --purge {name}) before the next build, which takes a slot that exists for "
+            "built"
+        )
+        try:
+            self.multipass.run("delete", "--purge", name, timeout=PURGE_SECONDS)
+            LOG.info("[%s] deleted", name)
+            return
+        except MultipassTimeout:
+            LOG.error(
+                "[%s] multipass delete --purge took over %d s: it may be left half-deleted; %s",
+                name,
+                PURGE_SECONDS,
+                todo,
+            )
+            raise
+        except MultipassError as error:
+            failed = error
+        try:
+            state = self.multipass.states(timeout=DIAGNOSE_SECONDS).get(name)
+        except MultipassError:
+            LOG.error(
+                "[%s] %s, and multipass list can't say whether it's gone: it may be left half-deleted; %s",
+                name,
+                failed,
+                todo,
+            )
+            raise
+        if state is not None:
+            LOG.error("[%s] %s, and it's still there (%s); %s", name, failed, state, todo)
+            raise failed
+        LOG.info("[%s] there was no instance to delete", name)
+
+    def _round(self, names: List[str], again: bool) -> None:
+        """
+        Builds the slots at once, a thread each, and returns once every one is built or has failed.
+
+        :param names: the slots.
+        :param again: whether their launch hung once already.
+        """
+        threads = [threading.Thread(target=self._build_one, args=(name, again)) for name in names]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+
+    @staticmethod
+    def _report(name: str, title: str, argv: List[str], keep: Optional[Callable[[str], object]] = None) -> None:
+        """
+        Runs one of _diagnose()'s commands, and logs the last DIAGNOSE_LINES lines of its output.
+
+        :param name: the slot, for the log.
+        :param title: what the command shows.
+        :param argv: the command, by its full path.
+        :param keep: the lines to log, by a test of each; all of them if left out.
+        """
+        LOG.debug("%s", " ".join(argv))
+        try:
+            result = subprocess.run(
+                argv, stdin=subprocess.DEVNULL, capture_output=True, timeout=DIAGNOSE_SECONDS, check=False
+            )
+        except subprocess.TimeoutExpired:
+            LOG.warning("[%s] %s: no answer in %d s", name, title, DIAGNOSE_SECONDS)
+            return
+        except OSError as error:
+            LOG.warning("[%s] %s: could not run %s: %s", name, title, argv[0], error)
+            return
+        lines = [
+            line.rstrip()
+            for output in (result.stdout, result.stderr)
+            for line in output.decode("utf-8", errors="replace").splitlines()
+            if line.strip() and (keep is None or keep(line))
+        ][-DIAGNOSE_LINES:]
+        LOG.warning("[%s] %s (exit %d):%s", name, title, result.returncode, "" if lines else " nothing")
+        for line in lines:
+            LOG.warning("[%s]     %s", name, line[:DIAGNOSE_LINE_LENGTH])
+
+
+def build(config: Config, multipass: Multipass, force: bool) -> int:
+    """
+    Creates the slots from base.yaml, in parallel, and snapshots each one stopped (see Build). On Linux, every wait is
+    bounded, and a slot whose launch hangs is built again.
+
+    :return: 0 when every slot is built (or already exists, without force), 1 otherwise.
+    """
+    return Build(config, multipass, force, sys.platform.startswith("linux")).run()
 
 
 class Pool:

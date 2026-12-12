@@ -150,19 +150,22 @@ class FakeBuildMultipass:
     def __init__(self, launch_failures: dict):
         self.launch_failures = launch_failures
 
-    def state(self, _name):
+    def state(self, _name, _timeout=None):
         """No slot exists yet."""
         return None
 
-    def launch(self, name, _config):
+    def launch(self, name, _config, _budget=None):
         """Raises the exception launch_failures gives the slot, if any."""
         if name in self.launch_failures:
             raise self.launch_failures[name]
 
     def stop(self, _name):
-        """Nothing to stop."""
+        """Nothing to stop (Mac and Windows)."""
 
-    def snapshot(self, _name):
+    def run(self, *_args, **_kwargs):
+        """Nothing to run: a bounded build (Linux) stops a slot with multipass stop itself."""
+
+    def snapshot(self, _name, **_timeouts):
         """Nothing to snapshot."""
 
 
