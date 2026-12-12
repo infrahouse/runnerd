@@ -301,6 +301,20 @@ def test_a_linux_build_bounds_every_wait(slots, cli, config_path):
     ]
 
 
+def test_the_slots_beside_a_hung_one_stop_without_a_list(slots, cli, config_path):
+    """
+    A multipass list asks every running instance for its addresses, so beside a slot whose launch hangs it waits on
+    that slot, and the lists of the slots that launched with it queue. A bounded build lists only before each slot's
+    first launch, when nothing has hung yet: the slots beside the hung one stop with multipass stop alone.
+    """
+    slots.plan("mac-2", "hang")
+    assert slots.build(config_path(slots=3)) == 0
+    # One list per slot, before its first launch; none before a stop.
+    lists = [call for call in cli.calls if call[:3] == ["list", "--format", "json"]]
+    assert len(lists) == 3
+    assert sorted(cli.commands("stop")) == [["stop", "mac-1"], ["stop", "mac-2"], ["stop", "mac-3"]]
+
+
 @pytest.mark.parametrize(
     "launch_seconds, left", [(0, 480), (400, 80), (LAUNCH_BUDGET_SECONDS - 1, LAUNCH_STEP_SECONDS)]
 )

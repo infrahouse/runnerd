@@ -159,8 +159,11 @@ class FakeBuildMultipass:
         if name in self.launch_failures:
             raise self.launch_failures[name]
 
-    def stop(self, _name, **_timeouts):
-        """Nothing to stop."""
+    def stop(self, _name):
+        """Nothing to stop (Mac and Windows)."""
+
+    def run(self, *_args, **_kwargs):
+        """Nothing to run: a bounded build (Linux) stops a slot with multipass stop itself."""
 
     def snapshot(self, _name, **_timeouts):
         """Nothing to snapshot."""

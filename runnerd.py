@@ -127,8 +127,10 @@ LAUNCH_BUDGET_SECONDS = 480
 # or with the few that hung with them. 3 slots at once were built in 260 to 275 s in all; multipass launch gets 330 s.
 RETRY_BUDGET_SECONDS = 360
 # Linux, build: the other waits of a slot's build, bounded so that a slot that hangs twice fails within 25 minutes (see
-# Build): a multipass list (before the first launch, and before the stop), the stop, and the snapshot. On EC2 a slot's
-# whole build took 365 s at most, the launch (apt, Docker, the runner, the images) most of it.
+# Build): the multipass list before a slot's first launch, the stop, and the snapshot. On EC2 a slot's whole build took
+# 365 s at most, the launch (apt, Docker, the runner, the images) most of it. There is no list before the stop: a
+# list asks every running instance for its addresses, so beside a slot whose launch hangs it waits on that slot, and
+# the lists of the slots that launched together queue behind it and each other.
 BUILD_LIST_SECONDS = 30
 BUILD_STOP_SECONDS = 90
 BUILD_SNAPSHOT_SECONDS = 90
@@ -712,13 +714,7 @@ class Multipass:
                 f"multipass exec {name} -- sudo tail -n 50 /var/log/cloud-init-output.log"
             )
 
-    def stop(
-        self,
-        name: str,
-        discard: bool = False,
-        timeout: int = STOP_TIMEOUT_SECONDS,
-        list_timeout: int = MULTIPASS_TIMEOUT_SECONDS,
-    ) -> None:
+    def stop(self, name: str, discard: bool = False) -> None:
         """
         Stops the instance, if it exists and isn't stopped already.
 
@@ -730,16 +726,14 @@ class Multipass:
         :param discard: True when the slot is restored before it serves again (reset, park, the end of run): then
             an instance that isn't Running, or a Running one whose graceful stop fails, is forced off. False before a
             snapshot (build), which must be of a clean shutdown: then those raise.
-        :param timeout: seconds until a multipass stop is killed.
-        :param list_timeout: seconds until the multipass list before it is killed.
         :raises MultipassError: when the instance can't be stopped.
         """
-        state = self.state(name, list_timeout)
+        state = self.state(name)
         if state in (None, "Stopped"):
             return
         if state == "Running":
             try:
-                self.run("stop", name, timeout=timeout)
+                self.run("stop", name, timeout=STOP_TIMEOUT_SECONDS)
                 return
             except MultipassError:
                 if not discard:
@@ -749,7 +743,7 @@ class Multipass:
             raise MultipassError(f"{name} is {state}: multipass stops only a Running instance gracefully")
         else:
             LOG.warning("[%s] is %s, which multipass doesn't stop gracefully: forcing it off", name, state)
-        self.run("stop", "--force", name, timeout=timeout)
+        self.run("stop", "--force", name, timeout=STOP_TIMEOUT_SECONDS)
 
     def start(self, name: str) -> None:
         """
@@ -1397,8 +1391,8 @@ class Build:  # pylint: disable=too-few-public-methods
     - before a slot's first launch, a list (BUILD_LIST_SECONDS, 30 s) and, with --force over a slot that exists, its
       delete (PURGE_SECONDS, 120 s): 150 s;
     - a launch, cloud-init and the ready check: the budget + 2 * LAUNCH_STEP_SECONDS, 510 s; 390 s the second time;
-    - after a launch, a list, the stop and the snapshot (30 + 90 + 90 s); after a hang, the diagnosis
-      (5 * DIAGNOSE_SECONDS) and the purge (PURGE_SECONDS + DIAGNOSE_SECONDS): 210 s either way.
+    - after a launch, the stop and the snapshot (90 + 90 s, and no list: see BUILD_LIST_SECONDS); after a hang, the
+      diagnosis (5 * DIAGNOSE_SECONDS) and the purge (PURGE_SECONDS + DIAGNOSE_SECONDS): 210 s at most either way.
     The second round starts within 150 + 510 + 210 = 870 s of the start, a slot that hangs again is logged as not
     built within 870 + 390 = 1260 s, and build returns within 1260 + 210 = 1470 s. Without --force, 120 s sooner.
     """
@@ -1415,11 +1409,9 @@ class Build:  # pylint: disable=too-few-public-methods
         self.force = force
         self.bounded = bounded
         if bounded:
-            self.list_timeout, self.stop_timeout = BUILD_LIST_SECONDS, BUILD_STOP_SECONDS
-            self.snapshot_timeout = BUILD_SNAPSHOT_SECONDS
+            self.list_timeout, self.snapshot_timeout = BUILD_LIST_SECONDS, BUILD_SNAPSHOT_SECONDS
         else:
-            self.list_timeout, self.stop_timeout = MULTIPASS_TIMEOUT_SECONDS, STOP_TIMEOUT_SECONDS
-            self.snapshot_timeout = SNAPSHOT_TIMEOUT_SECONDS
+            self.list_timeout, self.snapshot_timeout = MULTIPASS_TIMEOUT_SECONDS, SNAPSHOT_TIMEOUT_SECONDS
         # The slots built, and those whose launch hung once and that were deleted, in the order their threads got
         # there: a thread that ended on an unexpected error never gets to either.
         self.built: List[str] = []
@@ -1469,7 +1461,12 @@ class Build:  # pylint: disable=too-few-public-methods
                     raise
                 self._hung(name, again, error)
                 return
-            self.multipass.stop(name, timeout=self.stop_timeout, list_timeout=self.list_timeout)
+            if self.bounded:
+                # After a launch and a ready check that succeeded, the slot is Running; if it isn't, multipass stop says
+                # so itself. No list first (see BUILD_LIST_SECONDS).
+                self.multipass.run("stop", name, timeout=BUILD_STOP_SECONDS)
+            else:
+                self.multipass.stop(name)
             if self.config.reset == "snapshot":
                 self.multipass.snapshot(name, timeout=self.snapshot_timeout)
             LOG.info("[%s] built", name)
