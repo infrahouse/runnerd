@@ -37,7 +37,8 @@ job in its slot:
   192.168.0.0/16) or over IPv6, what it sends to the host itself, DNS and DHCP apart, and what it sends to another
   slot. So a job can't reach the host's SSH port, the host's network (on EC2, the VPC and its resolver) or another
   job's VM. It reaches DNS, which the host answers, and the internet. A unit loads the rules at boot, before
-  Multipass starts, and `run` starts no slot without them (see What runnerd does on its own).
+  Multipass starts. Multipass doesn't start if they don't load, and `run` starts no slot unless they are loaded as
+  they ship (see What runnerd does on its own).
 - **A slot can't reach the host's role.** The instance metadata service's address (169.254.169.254) is one of the
   private addresses the rules drop, so a job can't ask for the credentials of the instance's role. The GitHub token
   that registers runners stays on the host too: a slot only ever sees its own one-job registration.
@@ -54,8 +55,8 @@ Two things the rules rest on:
 
 - They name Multipass's bridges and the slots' ports by pattern (`mpqemubr*` and `tap-*`), as Multipass 1.17.2 names
   them: `mpqemubrzone1` and `tap-<11 hex digits>`. A Multipass that named them otherwise would leave the slots
-  unfiltered. That is one more reason the setup holds the snap's refreshes: before you move to another Multipass,
-  check the names it gives them (see Operating).
+  unfiltered. So the setup checks the names with a VM of your own before the service ever starts, and holds the
+  snap's refreshes: before runnerd runs on another Multipass, check them again (see Operating).
 - `run` checks the rules when it starts, not while it serves. Don't flush the ruleset under it: `nft flush ruleset`,
   and a firewall tool that does the same, removes these tables with the rest. `/usr/local/sbin/runnerd-slot-rules`
   puts them back.
@@ -443,7 +444,8 @@ root too.
 
    Each `nft list` must print its table. From now on `runnerd-slot-rules.service` loads the rules at every boot,
    before Multipass starts: multipassd boots again the slots that were running when the host went down, before runnerd
-   restores them, and no slot may run without the rules. If the unit fails, runnerd's unit doesn't start
+   restores them, and no slot may run without the rules. Enabling the unit is what makes multipassd require it, as
+   runnerd's unit does: if the rules don't load, neither starts, and no slot runs
    (`systemctl status runnerd-slot-rules.service` says why).
 
 5. Write the host's config, and store the token:
@@ -461,7 +463,21 @@ root too.
    /usr/bin/python3 /root/runnerd/runnerd.py build --config /etc/runnerd/runnerd.json
    ```
 
-7. Start the service, now and at every boot, and follow its log until every slot has registered a runner and reports
+7. Check that this Multipass names its bridge, and a VM's port on it, as the firewall rules expect: `mpqemubr...` and
+   `tap-...`. The snap you installed may be newer than the 1.17.2 the rules were tested with, and under other names
+   they would filter nothing. Check with a VM of your own that has run no job, before the service takes any:
+
+   ```bash
+   /snap/bin/multipass launch noble --name runnerd-names --cpus 1 --memory 1G --disk 5G
+   /usr/sbin/bridge link show | /usr/bin/grep -E '^[0-9]+: tap-[^ ]+ .* master mpqemubr'
+   /snap/bin/multipass delete --purge runnerd-names
+   ```
+
+   The second command must print one line: the VM's port, named `tap-...`, on a bridge named `mpqemubr...`. If it
+   prints nothing, stop here, and don't start the service: `/usr/sbin/bridge link show` alone shows the names this
+   Multipass uses, and the rules don't apply to them.
+
+8. Start the service, now and at every boot, and follow its log until every slot has registered a runner and reports
    `Listening for Jobs`:
 
    ```bash
@@ -472,7 +488,7 @@ root too.
    runnerd's log is in the journal. To try runnerd in the foreground first, run
    `/usr/bin/python3 /root/runnerd/runnerd.py run --config /etc/runnerd/runnerd.json`, and stop it with Ctrl-C.
 
-8. Reboot once, and check that everything comes back by itself:
+9. Reboot once, and check that everything comes back by itself:
 
    ```bash
    /usr/bin/systemctl reboot
@@ -508,6 +524,10 @@ config and the token: `build` needs a config, but never reads the token.
 
 - The clone is under root's home because the Multipass snap reads a file such as `base.yaml` only from its user's
   home. The config isn't beside `base.yaml`, so its `cloud_init` is the full path, `/root/runnerd/base.yaml`.
+- Both units have to be enabled, not only installed. `systemctl enable runnerd-slot-rules.service` links the unit into
+  `multi-user.target.wants` and into `snap.multipass.multipassd.service.requires`: the second link is what keeps
+  multipassd from starting when the rules don't load.
+- An image that carries a Multipass has to have passed the setup's step 7 with it.
 - The config that `run` reads must name the slots that `build` built: the same `host` and `slots`. `cpus`, `memory`,
   `disk`, `image` and `cloud_init` matter only when a slot is launched: at `build`, and for every job with
   `reset: "relaunch"`.
@@ -526,13 +546,15 @@ config and the token: `build` needs a config, but never reads the token.
   while a job runs. The command returns once the busy runners' jobs have finished, however long they take, and
   `systemctl stop --no-block runnerd.service` returns at once. To stop without waiting for the jobs, send the second
   SIGTERM: `systemctl kill --kill-whom=main --signal=SIGTERM runnerd.service`. Stopping or restarting multipassd or
-  `runnerd-slot-rules.service` stops runnerd first, the same way: its unit requires both. So does a reboot or a
-  shutdown of the host, except that systemd forces one that takes over 30 minutes, whatever still runs. runnerd's log
-  is the journal's: `journalctl --unit runnerd.service`.
+  `runnerd-slot-rules.service` stops runnerd first, the same way: its unit requires both. Stopping or restarting
+  `runnerd-slot-rules.service` then stops multipassd too, which requires it. So to load the rules again, run
+  `/usr/local/sbin/runnerd-slot-rules`, and leave the unit alone. A reboot or a shutdown of the host drains runnerd as
+  a stop does, except that systemd forces one that takes over 30 minutes, whatever still runs. runnerd's log is the
+  journal's: `journalctl --unit runnerd.service`.
 - On Linux, Multipass changes only when you refresh it, since the setup holds the snap's refreshes. To move to a new
-  Multipass: stop runnerd, run `snap refresh multipass` (naming the snap refreshes it in spite of the hold, which
-  stays), and start runnerd. Then check, while a slot runs, that `ip -brief link` still shows a bridge named
-  `mpqemubr...` and the slots' ports named `tap-...`: the firewall rules go by those names (see Security).
+  Multipass: stop runnerd, and run `snap refresh multipass` (naming the snap refreshes it in spite of the hold, which
+  stays). Then, before you start runnerd, repeat the setup's step 7: the firewall rules go by the names Multipass
+  gives its bridge and its ports (see Security). Start runnerd only if that step's check prints the VM's port.
 - Rebuild the slots (`build --force`, with runnerd stopped) when GitHub releases a new runner (bump the version and
   both SHA-256s in `base.yaml` first), and once a month for Ubuntu's security updates. Between rebuilds every job
   boots the same snapshot, so its packages get no newer. A runner that is behind updates itself at the start of every
@@ -551,14 +573,17 @@ What runnerd does on its own, and logs:
   removed every leftover it found, runnerd asks GitHub again, and stops when GitHub lists none. If GitHub can't be
   reached at start, runnerd asks again every minute, and leaves alone the runners it has registered by then. A drain
   stops the removal; the next start takes it up again.
-- On Linux, before anything else, `run` checks that the host's firewall rules for the slots are loaded. It asks
-  `nft` for the kernel's ruleset (`nft --json list ruleset`, which takes root) and looks for both tables
-  (`inet runnerd_slots` and `bridge runnerd_slots`), for each of their chains on its hook, and in each chain for as
-  many rules that drop as it ships with. If anything is missing, or `nft` can't say, runnerd logs what
-  (`starting no slot: the slots' firewall rules aren't all loaded: no table bridge runnerd_slots`, say), starts no
-  slot, and exits 1. systemd starts it again 30 s later, so it serves once the rules are back:
-  `/usr/local/sbin/runnerd-slot-rules` loads them, and can be run at any time. The check is made when `run` starts,
-  not while it serves. runnerd never loads the rules itself, and a Mac or a Windows host has none to check.
+- On Linux, before anything else, `run` checks that the host's firewall rules for the slots are loaded as they ship.
+  It asks `nft` for the kernel's ruleset (`nft --json list ruleset`, which takes root) and holds both tables
+  (`inet runnerd_slots` and `bridge runnerd_slots`) against what their files define: the table, with no flags (a
+  dormant table filters nothing); the set of private ranges, with its five prefixes; each chain, with its hook,
+  priority and policy; and in each chain the file's rules, in order, match for match and verdict for verdict, and no
+  others. The rule between slots may be either file's. If anything is missing or differs, or `nft` can't say, runnerd
+  logs what (`starting no slot: the slots' firewall rules aren't loaded as they ship: no table bridge runnerd_slots`,
+  say), starts no slot, and exits 1. systemd starts it again 30 s later, so it serves once the rules are back:
+  `/usr/local/sbin/runnerd-slot-rules` loads them, and can be run at any time. runnerd reads a rule as nftables 1.0.9,
+  Ubuntu 24.04's, lists it, and refuses rules that an nft lists otherwise. The check is made when `run` starts, not
+  while it serves. runnerd never loads the rules itself, and a Mac or a Windows host has none to check.
 - On Windows, before any slot starts, runnerd asks multipassd for one `multipass list`, and gives it 60 s. If it
   doesn't answer in that time, runnerd recovers it at once: it ends multipassd, turns the slots' VMs off in Hyper-V,
   and starts the service again. Without the check, each slot's first command would wait its own 120 s, one slot after
@@ -794,11 +819,13 @@ config is `/etc/runnerd/runnerd.json`, outside the clone, so the pull never touc
 | `base.yaml` | Rebuild the slots (below). |
 | `ec2.json` | Compare it with `/etc/runnerd/runnerd.json`, and take over what you need. |
 
-To install the files in `linux/` again, run step 4's `install` commands, then these. The loader replaces each table
-in one transaction, so the slots are never without the rules:
+To install the files in `linux/` again, run step 4's `install` commands, then these. `reenable` links the units as
+their files now say, and starts or stops nothing. The loader replaces each table in one transaction, so the slots are
+never without the rules:
 
 ```bash
 /usr/bin/systemctl daemon-reload
+/usr/bin/systemctl reenable runnerd-slot-rules.service runnerd.service
 /usr/local/sbin/runnerd-slot-rules
 ```
 
