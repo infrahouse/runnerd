@@ -8,7 +8,7 @@ Documentation=https://github.com/infrahouse/runnerd
 # or restarting either one stops this one first, which drains it (see TimeoutStopSec).
 Requires=runnerd-slot-rules.service snap.multipass.multipassd.service
 After=runnerd-slot-rules.service snap.multipass.multipassd.service
-# runnerd retries GitHub every minute; with the network up first, its first try works.
+# runnerd retries GitHub every minute. With the network up first, its first try works.
 Wants=network-online.target
 After=network-online.target
 

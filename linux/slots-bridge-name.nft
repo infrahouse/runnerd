@@ -1,7 +1,7 @@
 # The host's rule between runnerd's slots, by the bridge's name.
 #
 # What one slot sends to another never leaves Multipass's bridge, so the inet table's chains (slots.nft) never see it.
-# This drops it on the bridge. Matching the bridge's name needs the kernel's nft_meta_bridge; where the kernel lacks
+# This drops it on the bridge. Matching the bridge's name needs the kernel's nft_meta_bridge. Where the kernel lacks
 # it, runnerd-slot-rules loads slots-bridge-ports.nft instead.
 #
 # The next two lines replace the table (see slots.nft). If the kernel refuses the rule, it refuses all of this file,

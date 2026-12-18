@@ -1,8 +1,8 @@
 # The host's rules for runnerd's slots: what a slot sends through the host, and to the host itself.
 #
 # Multipass puts the slots on bridges of its own, behind the host's address. Multipass 1.17 names them mpqemubrzone1,
-# mpqemubrzone2 and mpqemubrzone3; the rules take every mpqemubr*. runnerd-slot-rules loads this file, then the rule
-# between slots (slots-bridge-name.nft or slots-bridge-ports.nft). `runnerd run` checks that they are loaded.
+# mpqemubrzone2 and mpqemubrzone3, and the rules take every mpqemubr*. runnerd-slot-rules loads this file, then the
+# rule between slots (slots-bridge-name.nft or slots-bridge-ports.nft). `runnerd run` checks that they are loaded.
 #
 # The next two lines replace the table: with the table after them they are one transaction, so loading this file again
 # leaves these rules once, not twice, and no packet passes between the old table and the new.
@@ -18,7 +18,7 @@ table inet runnerd_slots {
         elements = { 10.0.0.0/8, 100.64.0.0/10, 169.254.0.0/16, 172.16.0.0/12, 192.168.0.0/16 }
     }
 
-    # What a slot sends through the host: to the internet, yes; to a private address, or over IPv6, no.
+    # What a slot sends through the host. To the internet: yes. To a private address, or over IPv6: no.
     chain forward {
         type filter hook forward priority -10; policy accept;
         iifname "mpqemubr*" ip daddr @private drop

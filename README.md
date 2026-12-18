@@ -400,7 +400,7 @@ root too.
    /usr/bin/grep -c -w -E 'vmx|svm' /proc/cpuinfo
    ```
 
-2. Install Multipass and hold its refreshes; install nftables and Git, if the image doesn't have them:
+2. Install Multipass and hold its refreshes, and install nftables and Git if the image doesn't have them:
 
    ```bash
    /usr/bin/cloud-init status --wait
@@ -415,8 +415,9 @@ root too.
    The first two commands wait until the instance's first boot has finished. The hold matters: snapd refreshes a
    snap whenever a new revision is out, and a refresh restarts multipassd under the running slots, on a version
    nobody tested here. With the hold, Multipass changes only when you refresh it (see Operating). runnerd was tested
-   on Linux with Multipass 1.17.2 and its default driver, `qemu`; 1.17.0 and earlier are open to the advisory Setup:
-   Windows names. If `multipass version` fails right after the install, multipassd is still starting: run it again.
+   on Linux with Multipass 1.17.2 and its default driver, `qemu`. Multipass 1.17.0 and earlier are open to the
+   advisory that Setup: Windows names. If `multipass version` fails right after the install, multipassd is still
+   starting: run it again.
 
 3. Clone this repository to `/root/runnerd` (a clone, so that it can be upgraded: see Upgrading). Under root's home,
    because the Multipass snap reads a file such as `base.yaml` only from its user's home:
@@ -499,8 +500,8 @@ config and the token: `build` needs a config, but never reads the token.
 | `linux/slots-bridge-name.nft` | `/etc/runnerd/slots-bridge-name.nft` | 0644 |
 | `linux/slots-bridge-ports.nft` | `/etc/runnerd/slots-bridge-ports.nft` | 0644 |
 | `linux/runnerd-slot-rules` | `/usr/local/sbin/runnerd-slot-rules` | 0755 |
-| `linux/runnerd-slot-rules.service` | `/etc/systemd/system/runnerd-slot-rules.service` | 0644; enabled |
-| `linux/runnerd.service` | `/etc/systemd/system/runnerd.service` | 0644; enabled |
+| `linux/runnerd-slot-rules.service` | `/etc/systemd/system/runnerd-slot-rules.service` | 0644, enabled |
+| `linux/runnerd.service` | `/etc/systemd/system/runnerd.service` | 0644, enabled |
 | `ec2.json`, as the example | `/etc/runnerd/runnerd.json` | 0644 |
 | | `/etc/runnerd/github-token`, while the config has `token_file` | 0600 |
 | | runnerd's log: the journal, unit `runnerd.service`, identifier `runnerd` | |
@@ -522,7 +523,7 @@ config and the token: `build` needs a config, but never reads the token.
   `launchctl bootout "gui/$(id -u)/com.infrahouse.runnerd"` drains it and keeps launchd from starting it again, as
   `KeepAlive` does after any other exit; busy runners get the plist's `ExitTimeOut` (600 s).
 - On Linux, `systemctl stop runnerd.service` drains it: systemd sends SIGTERM to runnerd alone, and never kills it
-  while a job runs. The command returns once the busy runners' jobs have finished, however long they take;
+  while a job runs. The command returns once the busy runners' jobs have finished, however long they take, and
   `systemctl stop --no-block runnerd.service` returns at once. To stop without waiting for the jobs, send the second
   SIGTERM: `systemctl kill --kill-whom=main --signal=SIGTERM runnerd.service`. Stopping or restarting multipassd or
   `runnerd-slot-rules.service` stops runnerd first, the same way: its unit requires both. So does a reboot or a
@@ -595,7 +596,7 @@ What runnerd does on its own, and logs:
 
 An upgrade is a `git pull` of `main` in the clone the setup made, with runnerd stopped. A copy that isn't a clone (a
 ZIP download, say) can't pull: stop runnerd, clone the repository next to it, carry your config over, and swap the two
-folders. The steps below are for a Mac and for Windows; a Linux host's are at the end (Upgrading a Linux host).
+folders. The steps below are for a Mac and for Windows. A Linux host's are at the end (Upgrading a Linux host).
 
 1. Fetch, and see what the upgrade would change:
 
