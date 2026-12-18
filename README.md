@@ -403,6 +403,7 @@ root too.
 2. Install Multipass and hold its refreshes; install nftables and Git, if the image doesn't have them:
 
    ```bash
+   /usr/bin/cloud-init status --wait
    /usr/bin/snap wait system seed.loaded
    /usr/bin/snap install multipass
    /usr/bin/snap refresh --hold multipass
@@ -411,11 +412,11 @@ root too.
    /snap/bin/multipass version
    ```
 
-   The hold matters: snapd refreshes a snap whenever a new revision is out, and a refresh restarts multipassd under
-   the running slots, on a version nobody tested here. With the hold, Multipass changes only when you refresh it (see
-   Operating). runnerd was tested on Linux with Multipass 1.17.2 and its default driver, `qemu`; 1.17.0 and earlier
-   are open to the advisory Setup: Windows names. If `multipass version` fails right after the install, multipassd is
-   still starting: run it again.
+   The first two commands wait until the instance's first boot has finished. The hold matters: snapd refreshes a
+   snap whenever a new revision is out, and a refresh restarts multipassd under the running slots, on a version
+   nobody tested here. With the hold, Multipass changes only when you refresh it (see Operating). runnerd was tested
+   on Linux with Multipass 1.17.2 and its default driver, `qemu`; 1.17.0 and earlier are open to the advisory Setup:
+   Windows names. If `multipass version` fails right after the install, multipassd is still starting: run it again.
 
 3. Clone this repository to `/root/runnerd` (a clone, so that it can be upgraded: see Upgrading). Under root's home,
    because the Multipass snap reads a file such as `base.yaml` only from its user's home:
@@ -524,8 +525,9 @@ config and the token: `build` needs a config, but never reads the token.
   while a job runs. The command returns once the busy runners' jobs have finished, however long they take;
   `systemctl stop --no-block runnerd.service` returns at once. To stop without waiting for the jobs, send the second
   SIGTERM: `systemctl kill --kill-whom=main --signal=SIGTERM runnerd.service`. Stopping or restarting multipassd or
-  `runnerd-slot-rules.service` stops runnerd first, the same way: its unit requires both. runnerd's log is the
-  journal's: `journalctl --unit runnerd.service`.
+  `runnerd-slot-rules.service` stops runnerd first, the same way: its unit requires both. So does a reboot or a
+  shutdown of the host, except that systemd forces one that takes over 30 minutes, whatever still runs. runnerd's log
+  is the journal's: `journalctl --unit runnerd.service`.
 - On Linux, Multipass changes only when you refresh it, since the setup holds the snap's refreshes. To move to a new
   Multipass: stop runnerd, run `snap refresh --unhold multipass`, `snap refresh multipass` and
   `snap refresh --hold multipass`, and start runnerd. Then check, while a slot runs, that `ip -brief link` still
