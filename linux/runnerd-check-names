@@ -53,7 +53,7 @@ say() { # say <message>: on standard error, as the check's
 }
 
 stop() { # stop <what was found>: says why, and exits 1
-    say "$1. Don't start runnerd: the slots' firewall rules go by these names."
+    say "$1. Don't start runnerd until this check passes: the slots' firewall rules go by the names it checks."
     exit 1
 }
 
