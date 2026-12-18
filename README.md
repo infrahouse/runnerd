@@ -1,6 +1,6 @@
 # runnerd
 
-Ephemeral GitHub Actions runners for a GitHub organization, in Ubuntu 24.04 VMs on a workstation.
+Ephemeral GitHub Actions runners for a GitHub organization, in Ubuntu 24.04 VMs on a workstation or a Linux host.
 
 Each slot is a [Multipass](https://canonical.com/multipass) VM built once from `base.yaml` (Docker CE, the pinned
 runner, pre-pulled images) and snapshotted, stopped, as `clean`. For every job runnerd restores the slot to that
@@ -9,22 +9,72 @@ slot. The runner takes one job and exits, and the slot is restored again. Nothin
 job, and the GitHub token that registers runners stays on the host: a slot only ever sees its own one-job
 registration.
 
-runnerd runs on macOS (Multipass on QEMU) and on Windows 11 Pro (Multipass on Hyper-V). It is one Python file with no
-dependencies outside the standard library.
+runnerd runs on macOS (Multipass on QEMU), on Windows 11 Pro (Multipass on Hyper-V) and on Ubuntu 24.04 (Multipass on
+QEMU with KVM: an EC2 instance with nested virtualization, say). It is one Python file with no dependencies outside
+the standard library.
 
-## Security: keep these runners away from public repositories
+## Security
 
 runnerd registers its runners for the whole organization, in the runner group `runner_group_id` names (1, the
-**Default** group, if left out). Any repository the group serves can send jobs to your workstation. GitHub doesn't let
-a runner group serve public repositories unless you turn on **Allow public repositories** for it: leave that off. A
-pull request from a fork of a public repository would otherwise run its code on your machine.
+**Default** group, if left out). Any repository the group serves can send jobs to the host.
+
+### A workstation: keep these runners away from public repositories
+
+GitHub doesn't let a runner group serve public repositories unless you turn on **Allow public repositories** for it:
+leave that off. A pull request from a fork of a public repository would otherwise run its code on your machine. On a
+Mac and on Windows runnerd has no firewall rules for the slots: a job there reaches whatever the workstation's network
+lets a VM reach.
+
+### A Linux host that serves public repositories
+
+A Linux host set up as in Setup: Linux may serve a runner group that allows public repositories. Three things keep a
+job in its slot:
+
+- **The VM is restored after every job.** A job is root in its own VM only, and the next job boots the clean
+  snapshot: nothing a job leaves behind, a root-owned file or a systemd unit included, reaches another job.
+- **The host's firewall rules for the slots** (`linux/slots.nft`, and the rule between slots). They drop what a slot
+  sends through the host to a private IPv4 address (10.0.0.0/8, 100.64.0.0/10, 169.254.0.0/16, 172.16.0.0/12 and
+  192.168.0.0/16) or over IPv6, what it sends to the host itself, DNS and DHCP apart, and what it sends to another
+  slot. So a job can't reach the host's SSH port, the host's network (on EC2, the VPC and its resolver) or another
+  job's VM. It reaches DNS, which the host answers, and the internet. A unit loads the rules at boot, before
+  Multipass starts. Multipass doesn't start if they don't load, and `run` starts no slot unless they are loaded as
+  they ship (see What runnerd does on its own).
+- **A slot can't reach the host's role.** The instance metadata service's address (169.254.169.254) is one of the
+  private addresses the rules drop, so a job can't ask for the credentials of the instance's role. The GitHub token
+  that registers runners stays on the host too: a slot only ever sees its own one-job registration.
+
+What doesn't change:
+
+- **A job keeps what its own workflow gives it:** its secrets, and the roles its repository may assume. Nothing here
+  keeps a job from sending them anywhere on the internet.
+- **The boundary between a job and the host is KVM.** A job that breaks out of its VM is on the host.
+- **Pull requests from forks need approval** before their workflows run: keep that setting (the organization's
+  Actions settings, under fork pull request workflows). Once approved, a fork's job is a job like any other.
+
+Two things the rules rest on:
+
+- They name Multipass's bridges and the slots' ports by pattern (`mpqemubr*` and `tap-*`), as Multipass 1.17.2 names
+  them: `mpqemubrzone1` and `tap-<11 hex digits>`. A Multipass that named them otherwise would leave the slots
+  unfiltered. So the setup checks the names with a VM of your own before the service ever starts, and holds the
+  snap's refreshes: before runnerd runs on another Multipass, check them again (see Operating).
+- `run` checks the rules when it starts, not while it serves. Don't flush the ruleset under it: `nft flush ruleset`,
+  and a firewall tool that does the same, removes these tables with the rest. `/usr/local/sbin/runnerd-slot-rules`
+  puts them back.
+
+The workstation advice above stands for workstations.
 
 ## Labels: who gets these runners
 
-The slots carry the labels in the config's `labels`. The example configs give them `ci`, `ephemeral`, their
-architecture (`X64` or `ARM64`), and `location:` / `host:` labels, and leave out `self-hosted`, `Linux` and any OS
-release label. A job lands on these slots only when every label in its `runs-on` is among them, so existing workflows
-that ask for `self-hosted` keep their runners.
+The slots carry the labels in the config's `labels`. The workstation examples (`mac.json` and `windows.json`) give
+them `ci`, `ephemeral`, their architecture (`X64` or `ARM64`), and `location:` / `host:` labels, and leave out
+`self-hosted`, `Linux` and any OS release label. A job lands on these slots only when every label in its `runs-on` is
+among them, so existing workflows that ask for `self-hosted` keep their runners.
+
+`ec2.json` is the other case: the example of a pool that takes over the jobs of runners registered the usual way.
+Those runners carry `self-hosted`, `Linux` and `X64`, and workflows ask for them in `runs-on`. A just-in-time runner
+carries only the labels runnerd gives it, so the example names `self-hosted`, `Linux` and `X64` itself, with `noble`
+and `ci`: the pool takes those workflows' jobs, and none of them has to change. That is also why the workstation
+examples leave these labels out: a workstation shouldn't take every job that asks for `self-hosted`.
 
 To share jobs between these slots and runners elsewhere (in the cloud, say), give both a common label (`ci` in the
 examples) and have the jobs that may run anywhere ask for just that one. A job that needs a particular architecture
@@ -35,14 +85,18 @@ rerun and that don't create cloud resources.
 
 ## Hosts
 
-The example configs, for a Mac and a Windows desktop with 128 GB each:
+The example configs, for a Mac and a Windows desktop with 128 GB each, and for an EC2 instance with 4 vCPUs and 16 GB
+(m7i-flex.xlarge):
 
-| | `mac.json` | `windows.json` |
-| --- | --- | --- |
-| Slots | 3 × 4 vCPU, 16 GB, 60 GB disk | 5 × 8 vCPU, 2–16 GB (Dynamic Memory), 60 GB disk |
-| Arch label | `ARM64` | `X64` |
-| Multipass driver | `qemu` | `hyperv` (see Setup: Windows) |
-| Power | runs only on AC power; idle runners are released on battery | always on |
+| | `mac.json` | `windows.json` | `ec2.json` |
+| --- | --- | --- | --- |
+| Slots | 3 × 4 vCPU, 16 GB | 5 × 8 vCPU, 2–16 GB (Dynamic Memory) | 3 × 2 vCPU, 4 GB |
+| A slot's disk | 60 GB | 60 GB | 30 GB |
+| Arch label | `ARM64` | `X64` | `X64` |
+| Multipass driver | `qemu` | `hyperv` (see Setup: Windows) | `qemu`, on KVM (see Setup: Linux) |
+| Power | runs only on AC power; idle runners are released on battery | always on | always on |
+| Runs as | a LaunchAgent, as you | a scheduled task, as you | a systemd service, as root |
+| Firewall rules for the slots | none | none | nftables (see Security) |
 
 ### Dynamic Memory (Windows)
 
@@ -76,7 +130,7 @@ other keys have defaults.
 | `multipass` | Full path of the `multipass` CLI. |
 | `slots`, `cpus`, `memory`, `disk` | How many slots, and each one's size: 4 CPUs, `16G` and `60G` if left out. |
 | `image` | The Multipass image; `noble` if left out. |
-| `cloud_init` | The slots' cloud-init file, relative to the config file; `base.yaml` if left out. |
+| `cloud_init` | The slots' cloud-init file, relative to the config file, or a full path; `base.yaml` if left out. |
 | `labels` | The runners' labels. |
 | `runner_group_id` | The runner group; 1 (Default) if left out. |
 | `token_file` or `token_command` | Exactly one: the token's file, or a command (an argument list) that prints it. |
@@ -127,6 +181,16 @@ registration to anyone else, whatever the token's permissions. Keep the token on
       $token = Read-Host -AsSecureString -Prompt 'GitHub token'
       Set-Content -NoNewline -LiteralPath $file -Value (New-Object Net.NetworkCredential '', $token).Password
   }
+  ```
+
+- Linux, as root, in a file only root can read (`token_file` in `ec2.json`). `read -s` doesn't echo the token, and the
+  file exists with its permissions before the token goes into it:
+
+  ```bash
+  /usr/bin/install -d -m 0755 /etc/runnerd
+  /usr/bin/install -m 0600 /dev/null /etc/runnerd/github-token
+  read -r -s -p 'GitHub token: ' token && printf '%s' "$token" > /etc/runnerd/github-token
+  unset token
   ```
 
 runnerd reads the token every time it registers a runner, so a rotated token needs no restart: store the new one
@@ -318,6 +382,159 @@ with the same commands.
 
    Then set active hours in Settings → Windows Update → Advanced options. A restart fails the jobs in progress.
 
+## Setup: Linux
+
+For Ubuntu 24.04 on x86-64 with KVM: an EC2 instance, say. Run every command as root (`sudo -i`): the service runs as
+root too.
+
+1. Start from a fresh Ubuntu 24.04 instance of a type with nested virtualization, with a 60 GB volume: three built
+   slots take about 12 GB, and each slot's disk can grow to the config's `disk` while a job runs.
+
+   On EC2 the instance has to be launched with nested virtualization on: `--cpu-options NestedVirtualization=enabled`
+   for `aws ec2 run-instances` (AWS CLI 2.33.21 or later), `CpuOptions.NestedVirtualization` in a launch template. In
+   us-west-1, on 2026-12-11, these types had it: c7i, c7i-flex, c8i, c8i-flex, i7i, i7ie, m7i, m7i-flex, m8i,
+   m8i-flex, r7i, r8i and r8i-flex. The example config ran on m7i-flex.xlarge.
+
+   On the instance, this prints 0 when its vCPUs don't offer virtualization, and Multipass then can't start a slot:
+
+   ```bash
+   /usr/bin/grep -c -w -E 'vmx|svm' /proc/cpuinfo
+   ```
+
+2. Install Multipass and hold its refreshes, and install nftables and Git if the image doesn't have them:
+
+   ```bash
+   /usr/bin/cloud-init status --wait
+   /usr/bin/snap wait system seed.loaded
+   /usr/bin/snap install multipass
+   /usr/bin/snap refresh --hold multipass
+   /usr/bin/apt-get update
+   /usr/bin/apt-get install -y nftables git
+   /snap/bin/multipass version
+   ```
+
+   The first two commands wait until the instance's first boot has finished. The hold matters: snapd refreshes a
+   snap whenever a new revision is out, and a refresh restarts multipassd under the running slots, on a version
+   nobody tested here. With the hold, Multipass changes only when you refresh it (see Operating). runnerd was tested
+   on Linux with Multipass 1.17.2 and its default driver, `qemu`. Multipass 1.17.0 and earlier are open to the
+   advisory that Setup: Windows names. If `multipass version` fails right after the install, multipassd is still
+   starting: run it again.
+
+3. Clone this repository to `/root/runnerd` (a clone, so that it can be upgraded: see Upgrading). Under root's home,
+   because the Multipass snap reads a file such as `base.yaml` only from its user's home:
+
+   ```bash
+   /usr/bin/git clone https://github.com/infrahouse/runnerd.git /root/runnerd
+   ```
+
+4. Install the slots' firewall rules, their loader and the two units, and load the rules:
+
+   ```bash
+   /usr/bin/install -d -m 0755 /etc/runnerd
+   /usr/bin/install -m 0644 /root/runnerd/linux/slots.nft /root/runnerd/linux/slots-bridge-name.nft \
+       /root/runnerd/linux/slots-bridge-ports.nft /etc/runnerd/
+   /usr/bin/install -m 0755 /root/runnerd/linux/runnerd-slot-rules /usr/local/sbin/runnerd-slot-rules
+   /usr/bin/install -m 0644 /root/runnerd/linux/runnerd-slot-rules.service /root/runnerd/linux/runnerd.service \
+       /etc/systemd/system/
+   /usr/bin/systemctl daemon-reload
+   /usr/bin/systemctl enable --now runnerd-slot-rules.service
+   /usr/sbin/nft list table inet runnerd_slots
+   /usr/sbin/nft list table bridge runnerd_slots
+   ```
+
+   Each `nft list` must print its table. From now on `runnerd-slot-rules.service` loads the rules at every boot,
+   before Multipass starts: multipassd boots again the slots that were running when the host went down, before runnerd
+   restores them, and no slot may run without the rules. Enabling the unit is what makes multipassd require it, as
+   runnerd's unit does: if the rules don't load, neither starts, and no slot runs
+   (`systemctl status runnerd-slot-rules.service` says why).
+
+5. Write the host's config, and store the token:
+
+   ```bash
+   /usr/bin/install -m 0644 /root/runnerd/ec2.json /etc/runnerd/runnerd.json
+   ```
+
+   In `/etc/runnerd/runnerd.json`, set `org`, and set `host`, which names the slots and their runners: no two hosts
+   of the organization may share it. Then store the token (GitHub token, above).
+
+6. Build the slots (takes several minutes; they build in parallel):
+
+   ```bash
+   /usr/bin/python3 /root/runnerd/runnerd.py build --config /etc/runnerd/runnerd.json
+   ```
+
+7. Check that this Multipass names its bridge, and a VM's port on it, as the firewall rules expect: a bridge named
+   `mpqemubr...` and a port named `tap-...`. The snap you installed may be newer than the 1.17.2 the rules were tested
+   with, and under other names they would filter nothing. The check launches a VM of its own, which has run no job,
+   with a new name each run (`runnerd-names-<8 hex digits>`). It finds the one bridge port that the launch added and
+   that forwards, and deletes the VM. The slots' ports don't count: Multipass keeps a stopped VM's port on the bridge,
+   down.
+
+   ```bash
+   /root/runnerd/linux/runnerd-check-names
+   ```
+
+   It must say `the names are those the slots' firewall rules expect`, and exit 0. If it fails, stop here and don't
+   start the service: it says what it found. It deletes no VM but the one its launch made: if it says it left a VM (a
+   delete that failed, or a launch that didn't succeed), it names it. Look at that VM, and delete it
+   (`multipass delete --purge <its name>`) before you go on, so that no image is made with it.
+
+8. Start the service, now and at every boot, and follow its log until every slot has registered a runner and reports
+   `Listening for Jobs`:
+
+   ```bash
+   /usr/bin/systemctl enable --now runnerd.service
+   /usr/bin/journalctl --unit runnerd.service --follow
+   ```
+
+   runnerd's log is in the journal. To try runnerd in the foreground first, run
+   `/usr/bin/python3 /root/runnerd/runnerd.py run --config /etc/runnerd/runnerd.json`, and stop it with Ctrl-C.
+
+9. Reboot once, and check that everything comes back by itself:
+
+   ```bash
+   /usr/bin/systemctl reboot
+   ```
+
+   After the boot, all three units must be `active`, and the journal must show the rules' unit finished before
+   multipassd started:
+
+   ```bash
+   /usr/bin/systemctl is-active runnerd-slot-rules.service snap.multipass.multipassd.service runnerd.service
+   /usr/bin/journalctl --boot --output short-monotonic --unit runnerd-slot-rules.service \
+       --unit snap.multipass.multipassd.service | /usr/bin/head -n 20
+   ```
+
+### What goes where on a Linux host
+
+The two units and the loader name these paths, and nothing in them is filled in per host. An image can carry all of
+it, with the built slots (Multipass keeps them under `/var/snap/multipass/common/data/multipassd`), apart from the
+config and the token: `build` needs a config, but never reads the token.
+
+| In the repository | On the host | Mode |
+| --- | --- | --- |
+| the clone, with `runnerd.py` and `base.yaml` | `/root/runnerd/` | |
+| `linux/slots.nft` | `/etc/runnerd/slots.nft` | 0644 |
+| `linux/slots-bridge-name.nft` | `/etc/runnerd/slots-bridge-name.nft` | 0644 |
+| `linux/slots-bridge-ports.nft` | `/etc/runnerd/slots-bridge-ports.nft` | 0644 |
+| `linux/runnerd-slot-rules` | `/usr/local/sbin/runnerd-slot-rules` | 0755 |
+| `linux/runnerd-check-names` | `/root/runnerd/linux/runnerd-check-names`, run from the clone | 0755 |
+| `linux/runnerd-slot-rules.service` | `/etc/systemd/system/runnerd-slot-rules.service` | 0644, enabled |
+| `linux/runnerd.service` | `/etc/systemd/system/runnerd.service` | 0644, enabled |
+| `ec2.json`, as the example | `/etc/runnerd/runnerd.json` | 0644 |
+| | `/etc/runnerd/github-token`, while the config has `token_file` | 0600 |
+| | runnerd's log: the journal, unit `runnerd.service`, identifier `runnerd` | |
+
+- The clone is under root's home because the Multipass snap reads a file such as `base.yaml` only from its user's
+  home. The config isn't beside `base.yaml`, so its `cloud_init` is the full path, `/root/runnerd/base.yaml`.
+- Both units have to be enabled, not only installed. `systemctl enable runnerd-slot-rules.service` links the unit into
+  `multi-user.target.wants` and into `snap.multipass.multipassd.service.requires`: the second link is what keeps
+  multipassd from starting when the rules don't load.
+- An image that carries a Multipass has to have passed the setup's step 7 with it: `runnerd-check-names` exited 0.
+- The config that `run` reads must name the slots that `build` built: the same `host` and `slots`. `cpus`, `memory`,
+  `disk`, `image` and `cloud_init` matter only when a slot is launched: at `build`, and for every job with
+  `reset: "relaunch"`.
+
 ## Operating
 
 - `runnerd.py status --config <host>.json` shows the slots.
@@ -328,6 +545,21 @@ with the same commands.
   `schtasks /End /TN runnerd` stops it at once, the same way. On the Mac,
   `launchctl bootout "gui/$(id -u)/com.infrahouse.runnerd"` drains it and keeps launchd from starting it again, as
   `KeepAlive` does after any other exit; busy runners get the plist's `ExitTimeOut` (600 s).
+- On Linux, `systemctl stop runnerd.service` drains it: systemd sends SIGTERM to runnerd alone, and never kills it
+  while a job runs. The command returns once the busy runners' jobs have finished, however long they take, and
+  `systemctl stop --no-block runnerd.service` returns at once. To stop without waiting for the jobs, send the second
+  SIGTERM: `systemctl kill --kill-whom=main --signal=SIGTERM runnerd.service`. Stopping or restarting multipassd or
+  `runnerd-slot-rules.service` stops runnerd first, the same way: its unit requires both. Stopping or restarting
+  `runnerd-slot-rules.service` then stops multipassd too, which requires it. So to load the rules again, run
+  `/usr/local/sbin/runnerd-slot-rules`, and leave the unit alone. A reboot or a shutdown of the host drains runnerd as
+  a stop does, except that systemd forces one that takes over 30 minutes, whatever still runs. runnerd's log is the
+  journal's: `journalctl --unit runnerd.service`.
+- On Linux, Multipass changes only when you refresh it, since the setup holds the snap's refreshes. To move to a new
+  Multipass: stop runnerd, and run `snap refresh multipass` (naming the snap refreshes it in spite of the hold, which
+  stays). Then, before you start runnerd, run `/root/runnerd/linux/runnerd-check-names` (the setup's step 7): the
+  firewall rules go by the names Multipass gives its bridge and its ports (see Security). Start runnerd only if it
+  exits 0, and once `systemctl show snap.multipass.multipassd.service --property Requires` still lists
+  `runnerd-slot-rules.service` (`systemctl reenable runnerd-slot-rules.service` puts it back if not).
 - Rebuild the slots (`build --force`, with runnerd stopped) when GitHub releases a new runner (bump the version and
   both SHA-256s in `base.yaml` first), and once a month for Ubuntu's security updates. Between rebuilds every job
   boots the same snapshot, so its packages get no newer. A runner that is behind updates itself at the start of every
@@ -346,6 +578,17 @@ What runnerd does on its own, and logs:
   removed every leftover it found, runnerd asks GitHub again, and stops when GitHub lists none. If GitHub can't be
   reached at start, runnerd asks again every minute, and leaves alone the runners it has registered by then. A drain
   stops the removal; the next start takes it up again.
+- On Linux, before anything else, `run` checks that the host's firewall rules for the slots are loaded as they ship.
+  It asks `nft` for the kernel's ruleset (`nft --json list ruleset`, which takes root) and holds both tables
+  (`inet runnerd_slots` and `bridge runnerd_slots`) against what their files define: the table, with no flags (a
+  dormant table filters nothing); the set of private ranges, with its five prefixes; each chain, with its hook,
+  priority and policy; and in each chain the file's rules, in order, match for match and verdict for verdict, and no
+  others. The rule between slots may be either file's. If anything is missing or differs, or `nft` can't say, runnerd
+  logs what (`starting no slot: the slots' firewall rules aren't loaded as they ship: no table bridge runnerd_slots`,
+  say), starts no slot, and exits 1. systemd starts it again 30 s later, so it serves once the rules are back:
+  `/usr/local/sbin/runnerd-slot-rules` loads them, and can be run at any time. runnerd reads a rule as nftables 1.0.9,
+  Ubuntu 24.04's, lists it, and refuses rules that an nft lists otherwise. The check is made when `run` starts, not
+  while it serves. runnerd never loads the rules itself, and a Mac or a Windows host has none to check.
 - On Windows, before any slot starts, runnerd asks multipassd for one `multipass list`, and gives it 60 s. If it
   doesn't answer in that time, runnerd recovers it at once: it ends multipassd, turns the slots' VMs off in Hyper-V,
   and starts the service again. Without the check, each slot's first command would wait its own 120 s, one slot after
@@ -377,13 +620,13 @@ What runnerd does on its own, and logs:
   before the next `build`, which takes a slot that exists for built. On the Mac and Windows, a launch still gets 30
   minutes, every other command the time it had, and a hang fails the build.
 - If a slot stops on an error runnerd can't retry, `run` drains the other slots and exits 1, with the traceback in
-  the log; launchd or the scheduled task starts it again.
+  the log; launchd, the scheduled task or systemd starts it again.
 
 ## Upgrading
 
 An upgrade is a `git pull` of `main` in the clone the setup made, with runnerd stopped. A copy that isn't a clone (a
 ZIP download, say) can't pull: stop runnerd, clone the repository next to it, carry your config over, and swap the two
-folders.
+folders. The steps below are for a Mac and for Windows. A Linux host's are at the end (Upgrading a Linux host).
 
 1. Fetch, and see what the upgrade would change:
 
@@ -561,6 +804,50 @@ folders.
    Get-Content -Encoding UTF8 -Wait -Tail 30 -LiteralPath C:\runnerd\runnerd.log
    ```
 
+### Upgrading a Linux host
+
+The same steps, as root. Fetch, see what would change, stop runnerd, and pull:
+
+```bash
+/usr/bin/git -C /root/runnerd fetch
+/usr/bin/git -C /root/runnerd diff --stat HEAD origin/main
+/usr/bin/systemctl stop runnerd.service
+/usr/bin/git -C /root/runnerd pull --ff-only
+```
+
+`systemctl stop` drains runnerd, and returns once the busy runners' jobs have finished (see Operating). The host's
+config is `/etc/runnerd/runnerd.json`, outside the clone, so the pull never touches it. Then, by what changed:
+
+| Changed | Also |
+| --- | --- |
+| A file in `linux/` other than `runnerd-check-names` | Install it again, and load the rules (below). |
+| `linux/runnerd-check-names` | Nothing: it runs from the clone. |
+| `base.yaml` | Rebuild the slots (below). |
+| `ec2.json` | Compare it with `/etc/runnerd/runnerd.json`, and take over what you need. |
+
+To install the files in `linux/` again, run step 4's `install` commands, then these. `reenable` links the units as
+their files now say, and starts or stops nothing. The loader replaces each table in one transaction, so the slots are
+never without the rules:
+
+```bash
+/usr/bin/systemctl daemon-reload
+/usr/bin/systemctl reenable runnerd-slot-rules.service runnerd.service
+/usr/local/sbin/runnerd-slot-rules
+```
+
+To rebuild the slots:
+
+```bash
+/usr/bin/python3 /root/runnerd/runnerd.py build --force --config /etc/runnerd/runnerd.json
+```
+
+Start runnerd, and check that every slot registers a runner and reports `Listening for Jobs`:
+
+```bash
+/usr/bin/systemctl start runnerd.service
+/usr/bin/journalctl --unit runnerd.service --follow
+```
+
 ## Development
 
 runnerd itself needs nothing outside Python's standard library. The tests and the linters (pytest, black, pylint)
@@ -574,9 +861,12 @@ make lint
 make test
 ```
 
-The tests stand in for multipass and GitHub: none of them starts a VM or calls GitHub. The ones in
-`tests/test_runner_script.py` run the slots' runner script, so they need a POSIX host (bash, `/bin/bash` and
-`pgrep`): on Windows they're skipped. `make` alone lists the targets.
+The tests stand in for multipass, nft and GitHub: none of them starts a VM, loads a firewall rule or calls GitHub.
+The ones in `tests/test_runner_script.py` run the slots' runner script, so they need a POSIX host (bash, `/bin/bash`
+and `pgrep`): on Windows they're skipped, and so are the ones in `tests/test_linux_host.py` that run the Linux host's
+loader and names check, with an nft, a bridge and a multipass that touch nothing. One test asks a real `nft` to check
+the rules files (`nft -c -f`, which loads nothing either): it runs only on Linux, as root, where `nft` is installed.
+`make` alone lists the targets.
 
 ## Files
 
@@ -584,10 +874,15 @@ The tests stand in for multipass and GitHub: none of them starts a VM or calls G
 | --- | --- |
 | `runnerd.py` | The host side: build, run, status, destroy. Python 3.9+, standard library only. |
 | `base.yaml` | cloud-init for a slot. |
-| `mac.json`, `windows.json` | Example host settings. |
+| `mac.json`, `windows.json`, `ec2.json` | Example host settings. |
 | `com.infrahouse.runnerd.plist` | The Mac's LaunchAgent (a template). |
 | `runnerd-task.xml` | The Windows scheduled task (a template). |
-| `tests/` | The tests (pytest). |
+| `linux/slots.nft` | A Linux host's firewall rules for the slots: through the host, and to it. |
+| `linux/slots-bridge-name.nft`, `linux/slots-bridge-ports.nft` | The rule between slots, and its fallback. |
+| `linux/runnerd-slot-rules`, `linux/runnerd-slot-rules.service` | The rules' loader, and the unit that runs it. |
+| `linux/runnerd-check-names` | Checks that Multipass names its bridge and ports as the rules expect. |
+| `linux/runnerd.service` | A Linux host's systemd unit for `run`. |
+| `tests/` | The tests (pytest). `tests/nft/` holds what `nft` printed with the rules loaded. |
 | `Makefile`, `pyproject.toml`, `.pylintrc`, `requirements-dev.txt` | Development targets and the tools' settings. |
 
 ## License

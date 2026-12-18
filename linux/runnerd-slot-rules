@@ -1,0 +1,18 @@
+#!/bin/bash
+# Loads the host's firewall rules for runnerd's slots: /etc/runnerd/slots.nft, then the rule between slots.
+#
+# runnerd-slot-rules.service runs this at boot, before Multipass starts, so that no slot runs without the rules. Run by
+# hand, as root, it puts the rules back as they shipped: each file replaces its own table in one transaction.
+#
+# RUNNERD_NFT and RUNNERD_RULES name another nft and another directory: for the tests, which load nothing.
+set -euo pipefail
+
+nft=${RUNNERD_NFT:-/usr/sbin/nft}
+rules=${RUNNERD_RULES:-/etc/runnerd}
+
+"$nft" -f "$rules/slots.nft"
+# Between slots: by the bridge's name, or, where the kernel refuses that (no nft_meta_bridge), by the ports' names.
+if ! "$nft" -f "$rules/slots-bridge-name.nft"; then
+    echo "runnerd-slot-rules: no rule by the bridge's name (see above): loading the rule by the ports' names" >&2
+    "$nft" -f "$rules/slots-bridge-ports.nft"
+fi

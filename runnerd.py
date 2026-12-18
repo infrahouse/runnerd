@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""runnerd: ephemeral GitHub Actions runners in Multipass VMs on a workstation.
+"""runnerd: ephemeral GitHub Actions runners in Multipass VMs, on a workstation or a Linux host.
 
 Each slot is an Ubuntu 24.04 VM built once from base.yaml and snapshotted, stopped, as "clean". For every job, runnerd
 restores the slot to that snapshot, boots it, asks GitHub for a just-in-time (JIT) registration, and starts the runner
@@ -37,7 +37,7 @@ import urllib.error
 import urllib.request
 import uuid
 from types import FrameType, TracebackType
-from typing import Callable, Dict, Iterator, List, Optional, Set, Tuple, Type
+from typing import Callable, Dict, Iterator, List, NamedTuple, Optional, Set, Tuple, Type
 
 API_URL = "https://api.github.com"
 SNAPSHOT = "clean"
@@ -167,6 +167,14 @@ RECOVER_POLL_SECONDS = 10
 # Multipass.recover_if_not_answering).
 STARTUP_CHECK_SECONDS = 60
 POWERSHELL = r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe"
+# Linux: nft, which lists the kernel's ruleset for SlotRules, and the seconds it gets.
+NFT = "/usr/sbin/nft"
+NFT_SECONDS = 30
+# Linux: the host's firewall rules for the slots (linux/*.nft): the name of their table, in each family, and the
+# private IPv4 ranges that the inet table's set, private, holds. run starts no slot unless the rules are loaded (see
+# SlotRules, which has the chains and their rules).
+SLOT_RULES_TABLE = "runnerd_slots"
+SLOT_RULES_PRIVATE = ["10.0.0.0/8", "100.64.0.0/10", "169.254.0.0/16", "172.16.0.0/12", "192.168.0.0/16"]
 
 LOG = logging.getLogger("runnerd")
 
@@ -187,6 +195,13 @@ class MultipassTimeout(MultipassError):
 
 class GitHubError(Exception):
     """A GitHub API call failed, or the token couldn't be read. The slot retries."""
+
+
+class SlotRulesError(Exception):
+    """
+    Linux: the host's firewall rules for the slots aren't loaded as they ship, or nft couldn't say whether they are.
+    run starts no slot, and runnerd exits 1.
+    """
 
 
 def megabytes(size: str) -> int:
@@ -212,7 +227,7 @@ def parse_dynamic_memory(raw: dict) -> dict:
 
 
 class Config:  # pylint: disable=too-many-instance-attributes
-    """The host's settings, from a JSON file (see mac.json and windows.json): one attribute per setting."""
+    """The host's settings, from a JSON file (see mac.json, windows.json and ec2.json): one attribute per setting."""
 
     def __init__(self, path: str):
         with open(path, encoding="utf-8") as config_file:
@@ -970,6 +985,261 @@ class Multipass:
         if budget is None:
             return default
         return max(LAUNCH_STEP_SECONDS, int(started + budget - time.monotonic()))
+
+
+class ShippedRule(NamedTuple):
+    """One of the slots' firewall rules: as its file has it, and as nft lists it in JSON (the rule's "expr")."""
+
+    text: str
+    expr: List[dict]
+
+
+class ShippedChain(NamedTuple):
+    """
+    A chain of the slots' firewall rules: its hook's priority, and its rules in order. Each place holds the rules that
+    may be there: one, or, for the rule between slots, either file's (by the bridge's name, or by the ports' names).
+    """
+
+    priority: int
+    rules: List[Tuple[ShippedRule, ...]]
+
+
+class SlotRules:
+    """
+    Linux: the host's firewall rules for the slots, two nftables tables (linux/slots.nft, and slots-bridge-name.nft or
+    slots-bridge-ports.nft) that keep a slot off the host, the host's network and the other slots.
+    runnerd-slot-rules.service loads them at boot, before Multipass starts. runnerd doesn't load them: it checks that
+    they are loaded, before any slot starts (see run()).
+
+    Loaded means that nft lists, for each of the two tables, what its file defines:
+
+    - the table, with no flags: a dormant table has them, and filters nothing;
+    - in the inet table, the set private: an interval set of IPv4 addresses that holds SLOT_RULES_PRIVATE, no less
+      and no more;
+    - each chain: a filter chain on the hook it is named after, with the file's priority and policy;
+    - in each chain, the file's rules and no others, in the file's order, match for match and verdict for verdict.
+      The rule between slots may be either file's.
+
+    So rules that are partly there, or there and switched off, aren't taken for the rules: an emptied set, a rule for
+    another interface, an accept put before a drop. Handles differ from load to load and aren't compared. Neither is
+    what else the table may hold (another chain, a rule's comment), which can't undo a drop.
+
+    The check reads the kernel's ruleset as nft lists it in JSON (nft --json list ruleset). That takes root, and an
+    nft built with JSON, as Ubuntu's is. It knows a rule as nftables 1.0.9, Ubuntu 24.04's, lists it. An nft that
+    lists a rule otherwise fails the check, which names the rule: runnerd doesn't pass rules it can't read.
+    """
+
+    def __init__(self, nft: str = NFT):
+        """
+        :param nft: nft's full path.
+        """
+        self.nft = nft
+
+    def check(self) -> None:
+        """
+        Checks that the slots' rules are loaded as they ship.
+
+        :raises SlotRulesError: when a table, the set, a chain or a rule is missing or differs from its file, naming
+            each; or when nft can't run, fails, takes over NFT_SECONDS, or prints anything but a ruleset in JSON.
+        """
+        differences = self._differences(self._ruleset())
+        if differences:
+            raise SlotRulesError(f"the slots' firewall rules aren't loaded as they ship: {'; '.join(differences)}")
+
+    @classmethod
+    def shipped(cls) -> Dict[str, Dict[str, ShippedChain]]:
+        """
+        :return: by family and chain, the chains that the rules' files (linux/*.nft) load into the table
+            SLOT_RULES_TABLE, each with its rules.
+        """
+        slot = cls._meta("iifname", "mpqemubr*")
+        accept, drop = {"accept": None}, {"drop": None}
+        established = {"match": {"op": "in", "left": {"ct": {"key": "state"}}, "right": ["established", "related"]}}
+        through_the_host = [
+            ShippedRule(
+                'iifname "mpqemubr*" ip daddr @private drop', [slot, cls._payload("ip", "daddr", "@private"), drop]
+            ),
+            ShippedRule('iifname "mpqemubr*" meta nfproto ipv6 drop', [slot, cls._meta("nfproto", "ipv6"), drop]),
+        ]
+        to_the_host = [
+            ShippedRule('iifname "mpqemubr*" ct state established,related accept', [slot, established, accept]),
+            ShippedRule(
+                'iifname "mpqemubr*" udp dport { 53, 67 } accept',
+                [slot, cls._payload("udp", "dport", {"set": [53, 67]}), accept],
+            ),
+            ShippedRule('iifname "mpqemubr*" tcp dport 53 accept', [slot, cls._payload("tcp", "dport", 53), accept]),
+            ShippedRule('iifname "mpqemubr*" drop', [slot, drop]),
+        ]
+        between_slots = (
+            ShippedRule('meta ibrname "mpqemubr*" drop', [cls._meta("ibrname", "mpqemubr*"), drop]),
+            ShippedRule(
+                'iifname "tap-*" oifname "tap-*" drop',
+                [cls._meta("iifname", "tap-*"), cls._meta("oifname", "tap-*"), drop],
+            ),
+        )
+        return {
+            "inet": {
+                "forward": ShippedChain(-10, [(rule,) for rule in through_the_host]),
+                "input": ShippedChain(-10, [(rule,) for rule in to_the_host]),
+            },
+            "bridge": {"forward": ShippedChain(0, [between_slots])},
+        }
+
+    @classmethod
+    def _differences(cls, ruleset: List[dict]) -> List[str]:
+        """
+        :param ruleset: the ruleset's objects, as nft lists them in JSON: each a dict with one key, its kind.
+        :return: where the two tables differ from what their files define, a phrase each; none when the rules are
+            loaded as they ship.
+        """
+        differences: List[str] = []
+        for family, chains in cls.shipped().items():
+            # This table's objects, by kind, in nft's order, without their handles.
+            listed: Dict[str, List[dict]] = {}
+            for item in ruleset:
+                for kind, found in item.items():
+                    table = found.get("name" if kind == "table" else "table") if isinstance(found, dict) else None
+                    if table == SLOT_RULES_TABLE and found.get("family") == family:
+                        listed.setdefault(kind, []).append({key: found[key] for key in found if key != "handle"})
+            differences += cls._table_differences(family, chains, listed)
+        return differences
+
+    @staticmethod
+    def _meta(key: str, value: str) -> dict:
+        """
+        :param key: what of a packet's metadata is matched: iifname, say.
+        :param value: what it must be.
+        :return: the match, as nft lists it in JSON.
+        """
+        return {"match": {"op": "==", "left": {"meta": {"key": key}}, "right": value}}
+
+    @staticmethod
+    def _payload(protocol: str, field: str, value: object) -> dict:
+        """
+        :param protocol: the header that is matched: ip, udp or tcp.
+        :param field: the header's field: daddr, dport.
+        :param value: what it must be.
+        :return: the match, as nft lists it in JSON.
+        """
+        return {"match": {"op": "==", "left": {"payload": {"protocol": protocol, "field": field}}, "right": value}}
+
+    @staticmethod
+    def _rule_differences(chain: str, shipped: ShippedChain, listed: List[object]) -> List[str]:
+        """
+        :param chain: the chain, as the phrases name it.
+        :param shipped: the chain as its file defines it.
+        :param listed: the "expr" of each of the chain's rules, in nft's order.
+        :return: the first place where the chain's rules differ from the file's, as a phrase; nothing when they don't.
+        """
+        for number, either in enumerate(shipped.rules, start=1):
+            texts = " or ".join(f"`{rule.text}`" for rule in either)
+            if number > len(listed):
+                return [f"{chain} lacks its rule {number}, {texts}"]
+            if listed[number - 1] not in [rule.expr for rule in either]:
+                return [f"{chain}: its rule {number} isn't {texts}"]
+        if len(listed) > len(shipped.rules):
+            return [f"{chain} has {len(listed)} rules, where its file has {len(shipped.rules)}"]
+        return []
+
+    @staticmethod
+    def _set_differences(where: str, sets: List[dict]) -> List[str]:
+        """
+        :param where: the inet table, as the phrases name it.
+        :param sets: the table's sets, as nft lists them, without their handles.
+        :return: where the set private differs from the file's, a phrase each; nothing when it doesn't.
+        """
+        found = [dict(listed) for listed in sets if listed.get("name") == "private"]
+        if not found:
+            return [f"no set private in {where}"]
+        # A set that holds nothing is listed without elements.
+        elements = found[0].pop("elem", [])
+        wanted = {"family": "inet", "table": SLOT_RULES_TABLE, "name": "private", "type": "ipv4_addr"}
+        if found != [dict(wanted, flags=["interval"])] or not isinstance(elements, list):
+            return [f"set private in {where} isn't `type ipv4_addr; flags interval`"]
+        held = []
+        for element in elements:
+            prefix = element.get("prefix") if isinstance(element, dict) else None
+            if isinstance(prefix, dict):
+                held.append(f"{prefix.get('addr')}/{prefix.get('len')}")
+            else:
+                held.append(element if isinstance(element, str) else json.dumps(element))
+        lacks = [prefix for prefix in SLOT_RULES_PRIVATE if prefix not in held]
+        others = [prefix for prefix in held if prefix not in SLOT_RULES_PRIVATE]
+        differences = []
+        if lacks:
+            differences.append(f"set private in {where} lacks {', '.join(lacks)}")
+        if others:
+            differences.append(f"set private in {where} also holds {', '.join(others)}")
+        return differences
+
+    @classmethod
+    def _table_differences(
+        cls, family: str, chains: Dict[str, ShippedChain], listed: Dict[str, List[dict]]
+    ) -> List[str]:
+        """
+        :param family: the table's family: inet or bridge.
+        :param chains: the table's chains as its file defines them.
+        :param listed: the table's objects as nft lists them, by kind, without their handles.
+        :return: where the table differs from what its file defines, a phrase each; nothing when it doesn't.
+        """
+        where = f"table {family} {SLOT_RULES_TABLE}"
+        tables = listed.get("table", [])
+        if not tables:
+            return [f"no {where}"]
+        if tables != [{"family": family, "name": SLOT_RULES_TABLE}]:
+            # nftables 1.0.9 lists a dormant table's flags, but not by that name.
+            if "flags" in tables[0]:
+                return [f"{where} has flags, as a dormant table does: its file sets none"]
+            return [f"{where} isn't as its file defines it: nft lists {json.dumps(tables)[:200]}"]
+        differences = cls._set_differences(where, listed.get("set", [])) if family == "inet" else []
+        rules: Dict[str, List[object]] = {}
+        for rule in listed.get("rule", []):
+            rules.setdefault(str(rule.get("chain")), []).append(rule.get("expr"))
+        for name, shipped in chains.items():
+            wanted = {"family": family, "table": SLOT_RULES_TABLE, "name": name, "type": "filter", "hook": name}
+            wanted.update(prio=shipped.priority, policy="accept")
+            found = [chain for chain in listed.get("chain", []) if chain.get("name") == name]
+            if not found:
+                differences.append(f"no chain {name} in {where}")
+            elif found != [wanted]:
+                header = f"type filter hook {name} priority {shipped.priority}; policy accept;"
+                differences.append(f"chain {name} in {where} isn't `{header}`")
+            else:
+                differences += cls._rule_differences(f"chain {name} in {where}", shipped, rules.get(name, []))
+        return differences
+
+    def _ruleset(self) -> List[dict]:
+        """
+        :return: the objects of the kernel's ruleset (tables, chains, rules, ...), as nft lists them in JSON.
+        :raises SlotRulesError: when nft can't say.
+        """
+        argv = [self.nft, "--json", "list", "ruleset"]
+        command = "nft --json list ruleset"
+        failure = "can't check the slots' firewall rules"
+        LOG.debug("%s", " ".join(argv))
+        try:
+            result = subprocess.run(
+                argv,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                errors="replace",
+                timeout=NFT_SECONDS,
+                check=False,
+            )
+        except subprocess.TimeoutExpired as error:
+            raise SlotRulesError(f"{failure}: {command} took over {NFT_SECONDS} s") from error
+        except OSError as error:
+            raise SlotRulesError(f"{failure}: could not run {self.nft}: {error}") from error
+        if result.returncode != 0:
+            raise SlotRulesError(f"{failure}: {command} exited {result.returncode}: {result.stderr.strip()}")
+        try:
+            objects = json.loads(result.stdout)["nftables"]
+        except (ValueError, KeyError, TypeError) as error:
+            raise SlotRulesError(f"{failure}: {command} printed something unexpected: {error!r}") from error
+        if not isinstance(objects, list) or not all(isinstance(item, dict) for item in objects):
+            raise SlotRulesError(f"{failure}: {command} printed something unexpected: {result.stdout.strip()[:200]!r}")
+        return objects
 
 
 def on_ac_power() -> bool:
@@ -1752,8 +2022,8 @@ class Pool:
         Nothing here waits on GitHub, pmset or a slot: they run in threads of their own (watch_power(), release_idle()),
         and a signal ends the wait between two checks. A second signal returns at once.
 
-        :return: 0, or 1 when a slot stopped on an error it can't retry: launchd or the scheduled task then starts
-            runnerd again.
+        :return: 0, or 1 when a slot stopped on an error it can't retry: launchd, the scheduled task or systemd then
+            starts runnerd again.
         """
         for slot in self.slots:
             slot.start()
@@ -1786,10 +2056,15 @@ class Pool:
 
 def run(config: Config, multipass: Multipass) -> int:
     """
-    Keeps every slot serving jobs until stopped (see Pool).
+    Keeps every slot serving jobs until stopped (see Pool). On Linux, not without the slots' firewall rules (see
+    SlotRules).
 
     :return: Pool.serve()'s exit code.
+    :raises SlotRulesError: on Linux, when the slots' firewall rules aren't loaded as they ship, or nft can't say.
+        Nothing has started by then: no slot, no multipass command, no call to GitHub.
     """
+    if sys.platform.startswith("linux"):
+        SlotRules().check()
     github = GitHub(config)
     if sys.platform == "win32":
         multipass.recover_slots = config.slot_names()
@@ -1910,7 +2185,13 @@ def main() -> int:
     if args.command == "build":
         return build(config, multipass, args.force)
     if args.command == "run":
-        return run(config, multipass)
+        try:
+            return run(config, multipass)
+        except SlotRulesError as error:
+            LOG.error(
+                "starting no slot: %s (runnerd-slot-rules.service loads the rules: see the README, Setup: Linux)", error
+            )
+            return 1
     if args.command == "status":
         return status(config, multipass)
     return destroy(config, multipass)

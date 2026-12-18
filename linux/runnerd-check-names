@@ -1,0 +1,113 @@
+#!/bin/bash
+# Checks that this host's Multipass names its bridge, and a VM's port on it, as the slots' firewall rules expect: a
+# bridge named mpqemubr... and a port named tap-... (see /etc/runnerd/slots.nft). Under other names the rules filter
+# nothing, and the slots would serve jobs unfiltered.
+#
+# It launches a VM of its own, which has run no job, and looks for the bridge port that the launch added and that
+# forwards. The ports that forwarded before the launch don't count, and neither do the stopped slots' ports: Multipass
+# keeps a stopped VM's port on the bridge, down ("state disabled"), until the VM is deleted. Exactly one new forwarding
+# port, named tap-... on a bridge named mpqemubr...: it says so, and exits 0. Anything else: it says what it found, and
+# exits non-zero.
+#
+# The VM has a name of its own for each run, runnerd-names-<8 hex digits>, and the check deletes it only once its
+# launch has succeeded: then the VM is this run's. A delete that fails fails the check, which names the VM left. A
+# launch that fails may have left a VM half-made, or met one of the same name: the check deletes nothing it can't tell
+# is its own, and names the VM for someone to look at. Nothing is launched before the first listing of the bridge's
+# ports has worked.
+#
+# Run it as root, with runnerd stopped: at setup, and after every refresh of the Multipass snap (see the README). It
+# runs from the clone, as /root/runnerd/linux/runnerd-check-names.
+#
+# RUNNERD_BRIDGE and RUNNERD_MULTIPASS name another bridge and multipass: for the tests, which launch nothing.
+set -euo pipefail
+export LC_ALL=C
+
+bridge=${RUNNERD_BRIDGE:-/usr/sbin/bridge}
+multipass=${RUNNERD_MULTIPASS:-/snap/bin/multipass}
+# From bash itself: no /dev/urandom, which a chroot can lack.
+probe=runnerd-names-$(printf '%04x%04x' "$RANDOM" "$RANDOM")
+# What this run has done with its VM: none (nothing launched), launching (a launch was started and hasn't succeeded),
+# launched (the VM is this run's, to delete on the way out).
+probe_state=none
+
+forwarding() { # the bridge ports that forward, sorted, one per line: <port> <bridge>
+    # A port's line: "9: tap-0a1b2c3d4e5: <...> mtu 1500 master mpqemubrzone1 state forwarding priority 32 cost 100".
+    # A veth's name has its peer after an @.
+    "$bridge" link show | awk '
+        $1 ~ /^[0-9]+:$/ {
+            port = $2
+            sub(/@.*/, "", port)
+            sub(/:$/, "", port)
+            master = ""
+            state = ""
+            for (i = 3; i < NF; i++) {
+                if ($i == "master") master = $(i + 1)
+                if ($i == "state") state = $(i + 1)
+            }
+            if (master != "" && state == "forwarding") print port, master
+        }' | sort
+}
+
+say() { # say <message>: on standard error, as the check's
+    echo "runnerd-check-names: $1" >&2
+}
+
+stop() { # stop <what was found>: says why, and exits 1
+    say "$1. Don't start runnerd until this check passes: the slots' firewall rules go by the names it checks."
+    exit 1
+}
+
+finish() { # on the way out: deletes the VM if it is this run's, or names it if that can't be told
+    local status=$?
+    case $probe_state in
+        launched)
+            if ! "$multipass" delete --purge "$probe" < /dev/null; then
+                say "multipass delete --purge $probe failed (see above): the VM is left. Delete it before the host"
+                say "serves jobs, and before an image is made of it."
+                status=1
+            fi
+            ;;
+        launching)
+            say "the launch of $probe didn't succeed: a VM of that name may be left half-made, or another VM"
+            say "may have had the name. This check deletes no VM it can't tell is its own:"
+            say "if multipass list shows $probe, look at it, and delete it (multipass delete --purge $probe)"
+            say "once you know it is this check's."
+            ;;
+    esac
+    exit "$status"
+}
+trap finish EXIT
+
+before=$(forwarding)
+probe_state=launching
+if ! "$multipass" launch noble --name "$probe" --cpus 1 --memory 1G --disk 5G < /dev/null; then
+    stop "multipass launch $probe failed (see above), so the names weren't checked"
+fi
+probe_state=launched
+after=$(forwarding)
+# The ports in after that aren't in before. No process substitution: it needs /dev/fd, which a chroot can lack.
+added=()
+while read -r line; do
+    case $'\n'"$before"$'\n' in
+        *$'\n'"$line"$'\n'*) ;;
+        *) [ -z "$line" ] || added+=("$line") ;;
+    esac
+done <<< "$after"
+if [ "${#added[@]}" -ne 1 ]; then
+    found=none
+    if [ "${#added[@]}" -gt 0 ]; then
+        found=$(printf '%s, ' "${added[@]/ / on }")
+        found=${found%, }
+    fi
+    stop "the launch of $probe added ${#added[@]} forwarding bridge ports, not 1: $found"
+fi
+read -r port master <<< "${added[0]}"
+case "$port" in
+    tap-*) ;;
+    *) stop "$probe's port is $port, on $master: not named tap-..." ;;
+esac
+case "$master" in
+    mpqemubr*) ;;
+    *) stop "$probe's port is $port, on $master: the bridge isn't named mpqemubr..." ;;
+esac
+echo "runnerd-check-names: $probe's port is $port, on $master: the names are those the slots' firewall rules expect"

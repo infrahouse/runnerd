@@ -1,8 +1,14 @@
-"""Tests for the host's settings: Config, and the sizes dynamic_memory takes."""
+"""Tests for the host's settings: Config, the sizes dynamic_memory takes, and the example configs."""
+
+import json
+import pathlib
+from typing import Callable
 
 import pytest
 
 from runnerd import Config, megabytes, parse_dynamic_memory
+
+REPOSITORY = pathlib.Path(__file__).parent.parent
 
 
 def test_config_defaults(config_path, tmp_path):
@@ -15,6 +21,46 @@ def test_config_defaults(config_path, tmp_path):
     assert config.dynamic_memory is None
     assert config.cloud_init == str(tmp_path / "base.yaml")
     assert config.slot_names() == ["mac-1", "mac-2"]
+
+
+def test_cloud_init_by_its_full_path(config_path: Callable[..., str], tmp_path: pathlib.Path) -> None:
+    """
+    cloud_init is relative to the config file, or a full path: for a config that isn't beside base.yaml, as on a Linux
+    host, whose config is in /etc/runnerd.
+    """
+    elsewhere = str(tmp_path / "elsewhere" / "base.yaml")
+    assert Config(config_path(cloud_init=elsewhere)).cloud_init == elsewhere
+    beside = Config(config_path(cloud_init="slots/base.yaml")).cloud_init
+    assert pathlib.Path(beside) == tmp_path / "slots" / "base.yaml"
+
+
+@pytest.mark.parametrize("example", ["mac.json", "windows.json", "ec2.json"])
+def test_example_configs_load(example: str) -> None:
+    """Each example config is one runnerd takes."""
+    config = Config(str(REPOSITORY / example))
+    assert config.slot_names()[0] == f"{config.host}-1"
+
+
+def test_ec2_example() -> None:
+    """
+    ec2.json, the example for an EC2 host: 3 slots of 2 vCPUs and 4G, which is what EC2 ran on m7i-flex.xlarge; the
+    labels of a pool that takes over the jobs of runners registered the usual way; the token in a file that is root's;
+    and base.yaml by its full path, under root's home, where the Multipass snap can read it.
+    """
+    config = Config(str(REPOSITORY / "ec2.json"))
+    assert (config.slots, config.cpus, config.memory, config.image) == (3, 2, "4G", "noble")
+    assert config.labels == ["self-hosted", "Linux", "X64", "noble", "ci"]
+    assert config.multipass == "/snap/bin/multipass"
+    assert (config.token_file, config.token_command) == ("/etc/runnerd/github-token", None)
+    assert config.reset == "snapshot"
+    raw = json.loads((REPOSITORY / "ec2.json").read_text(encoding="utf-8"))
+    assert raw["cloud_init"] == "/root/runnerd/base.yaml"
+
+
+def test_base_yaml_sets_utc() -> None:
+    """A slot's clock is UTC, whatever the host's time zone: base.yaml sets it."""
+    lines = (REPOSITORY / "base.yaml").read_text(encoding="utf-8").splitlines()
+    assert "timezone: Etc/UTC" in lines
 
 
 @pytest.mark.parametrize(
