@@ -463,19 +463,18 @@ root too.
    /usr/bin/python3 /root/runnerd/runnerd.py build --config /etc/runnerd/runnerd.json
    ```
 
-7. Check that this Multipass names its bridge, and a VM's port on it, as the firewall rules expect: `mpqemubr...` and
-   `tap-...`. The snap you installed may be newer than the 1.17.2 the rules were tested with, and under other names
-   they would filter nothing. Check with a VM of your own that has run no job, before the service takes any:
+7. Check that this Multipass names its bridge, and a VM's port on it, as the firewall rules expect: a bridge named
+   `mpqemubr...` and a port named `tap-...`. The snap you installed may be newer than the 1.17.2 the rules were tested
+   with, and under other names they would filter nothing. The check launches a VM of its own (`runnerd-names`), which
+   has run no job, finds the one bridge port that its launch added and that forwards, and deletes the VM. The slots'
+   ports don't count: Multipass keeps a stopped VM's port on the bridge, down.
 
    ```bash
-   /snap/bin/multipass launch noble --name runnerd-names --cpus 1 --memory 1G --disk 5G
-   /usr/sbin/bridge link show | /usr/bin/grep -E '^[0-9]+: tap-[^ ]+ .* master mpqemubr'
-   /snap/bin/multipass delete --purge runnerd-names
+   /root/runnerd/linux/runnerd-check-names
    ```
 
-   The second command must print one line: the VM's port, named `tap-...`, on a bridge named `mpqemubr...`. If it
-   prints nothing, stop here, and don't start the service: `/usr/sbin/bridge link show` alone shows the names this
-   Multipass uses, and the rules don't apply to them.
+   It must end with `the names are those the slots' firewall rules expect`, and exit 0. If it fails, stop here and
+   don't start the service: it says what it found, and the rules don't apply to it.
 
 8. Start the service, now and at every boot, and follow its log until every slot has registered a runner and reports
    `Listening for Jobs`:
@@ -516,6 +515,7 @@ config and the token: `build` needs a config, but never reads the token.
 | `linux/slots-bridge-name.nft` | `/etc/runnerd/slots-bridge-name.nft` | 0644 |
 | `linux/slots-bridge-ports.nft` | `/etc/runnerd/slots-bridge-ports.nft` | 0644 |
 | `linux/runnerd-slot-rules` | `/usr/local/sbin/runnerd-slot-rules` | 0755 |
+| `linux/runnerd-check-names` | `/root/runnerd/linux/runnerd-check-names`, run from the clone | 0755 |
 | `linux/runnerd-slot-rules.service` | `/etc/systemd/system/runnerd-slot-rules.service` | 0644, enabled |
 | `linux/runnerd.service` | `/etc/systemd/system/runnerd.service` | 0644, enabled |
 | `ec2.json`, as the example | `/etc/runnerd/runnerd.json` | 0644 |
@@ -527,7 +527,7 @@ config and the token: `build` needs a config, but never reads the token.
 - Both units have to be enabled, not only installed. `systemctl enable runnerd-slot-rules.service` links the unit into
   `multi-user.target.wants` and into `snap.multipass.multipassd.service.requires`: the second link is what keeps
   multipassd from starting when the rules don't load.
-- An image that carries a Multipass has to have passed the setup's step 7 with it.
+- An image that carries a Multipass has to have passed the setup's step 7 with it: `runnerd-check-names` exited 0.
 - The config that `run` reads must name the slots that `build` built: the same `host` and `slots`. `cpus`, `memory`,
   `disk`, `image` and `cloud_init` matter only when a slot is launched: at `build`, and for every job with
   `reset: "relaunch"`.
@@ -553,8 +553,10 @@ config and the token: `build` needs a config, but never reads the token.
   journal's: `journalctl --unit runnerd.service`.
 - On Linux, Multipass changes only when you refresh it, since the setup holds the snap's refreshes. To move to a new
   Multipass: stop runnerd, and run `snap refresh multipass` (naming the snap refreshes it in spite of the hold, which
-  stays). Then, before you start runnerd, repeat the setup's step 7: the firewall rules go by the names Multipass
-  gives its bridge and its ports (see Security). Start runnerd only if that step's check prints the VM's port.
+  stays). Then, before you start runnerd, run `/root/runnerd/linux/runnerd-check-names` (the setup's step 7): the
+  firewall rules go by the names Multipass gives its bridge and its ports (see Security). Start runnerd only if it
+  exits 0, and once `systemctl show snap.multipass.multipassd.service --property Requires` still lists
+  `runnerd-slot-rules.service` (`systemctl reenable runnerd-slot-rules.service` puts it back if not).
 - Rebuild the slots (`build --force`, with runnerd stopped) when GitHub releases a new runner (bump the version and
   both SHA-256s in `base.yaml` first), and once a month for Ubuntu's security updates. Between rebuilds every job
   boots the same snapshot, so its packages get no newer. A runner that is behind updates itself at the start of every
@@ -815,7 +817,8 @@ config is `/etc/runnerd/runnerd.json`, outside the clone, so the pull never touc
 
 | Changed | Also |
 | --- | --- |
-| A file in `linux/` | Install it again, and load the rules (below). |
+| A file in `linux/` other than `runnerd-check-names` | Install it again, and load the rules (below). |
+| `linux/runnerd-check-names` | Nothing: it runs from the clone. |
 | `base.yaml` | Rebuild the slots (below). |
 | `ec2.json` | Compare it with `/etc/runnerd/runnerd.json`, and take over what you need. |
 
@@ -857,10 +860,10 @@ make test
 
 The tests stand in for multipass, nft and GitHub: none of them starts a VM, loads a firewall rule or calls GitHub.
 The ones in `tests/test_runner_script.py` run the slots' runner script, so they need a POSIX host (bash, `/bin/bash`
-and `pgrep`): on Windows they're skipped, and so are the ones in `tests/test_linux_host.py` that run the Linux
-host's loader, with an nft that loads nothing. One test asks a real `nft` to check the rules files (`nft -c -f`,
-which loads nothing either): it runs only on Linux, as root, where `nft` is installed. `make` alone lists the
-targets.
+and `pgrep`): on Windows they're skipped, and so are the ones in `tests/test_linux_host.py` that run the Linux host's
+loader and names check, with an nft, a bridge and a multipass that touch nothing. One test asks a real `nft` to check
+the rules files (`nft -c -f`, which loads nothing either): it runs only on Linux, as root, where `nft` is installed.
+`make` alone lists the targets.
 
 ## Files
 
@@ -874,6 +877,7 @@ targets.
 | `linux/slots.nft` | A Linux host's firewall rules for the slots: through the host, and to it. |
 | `linux/slots-bridge-name.nft`, `linux/slots-bridge-ports.nft` | The rule between slots, and its fallback. |
 | `linux/runnerd-slot-rules`, `linux/runnerd-slot-rules.service` | The rules' loader, and the unit that runs it. |
+| `linux/runnerd-check-names` | Checks that Multipass names its bridge and ports as the rules expect. |
 | `linux/runnerd.service` | A Linux host's systemd unit for `run`. |
 | `tests/` | The tests (pytest). `tests/nft/` holds what `nft` printed with the rules loaded. |
 | `Makefile`, `pyproject.toml`, `.pylintrc`, `requirements-dev.txt` | Development targets and the tools' settings. |
