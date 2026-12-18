@@ -19,6 +19,9 @@ After=network-online.target
 # No --log: runnerd logs to standard output, which the journal keeps (journalctl -u runnerd).
 ExecStart=/usr/bin/python3 /root/runnerd/runnerd.py run --config /etc/runnerd/runnerd.json
 Environment=PYTHONUNBUFFERED=1
+# HOME as a root shell has it: that is how `build` runs, and how runnerd ran when it was tested on EC2. systemd sets
+# none for a service that runs as root, and the Multipass snap's client keeps its own files under its user's home.
+Environment=HOME=/root
 SyslogIdentifier=runnerd
 
 # systemctl stop drains: SIGTERM goes to runnerd's main process alone (mixed). Sent to the whole control group, it

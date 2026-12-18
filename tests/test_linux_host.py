@@ -387,6 +387,7 @@ def test_runnerd_runs_as_root_and_logs_to_the_journal():
     service = sections["Service"]
     assert service["ExecStart"] == ["/usr/bin/python3 /root/runnerd/runnerd.py run --config /etc/runnerd/runnerd.json"]
     assert "User" not in service and "Group" not in service
+    assert "HOME=/root" in service["Environment"], "as build has it, in root's shell: the Multipass snap goes by it"
     assert service.get("Type", ["simple"]) == ["simple"]
     assert words(sections["Install"], "WantedBy") == ["multi-user.target"]
 
