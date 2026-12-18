@@ -1,0 +1,42 @@
+# runnerd as a systemd service on a Linux host: `runnerd run`, as root, with its log in the journal.
+#
+# Install as /etc/systemd/system/runnerd.service (see the README, "Setup: Linux").
+[Unit]
+Description=runnerd: ephemeral GitHub Actions runners in Multipass VMs
+Documentation=https://github.com/infrahouse/runnerd
+# Not without the slots' firewall rules, nor without Multipass: if either unit fails, this one doesn't start. Stopping
+# or restarting either one stops this one first, which drains it (see TimeoutStopSec).
+Requires=runnerd-slot-rules.service snap.multipass.multipassd.service
+After=runnerd-slot-rules.service snap.multipass.multipassd.service
+# runnerd retries GitHub every minute; with the network up first, its first try works.
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+# As root (no User=): runnerd checks the slots' rules with `nft list ruleset`, which only root may run, and Multipass
+# serves root with nothing more to set up. The token's file is root's alone.
+#
+# No --log: runnerd logs to standard output, which the journal keeps (journalctl -u runnerd).
+ExecStart=/usr/bin/python3 /root/runnerd/runnerd.py run --config /etc/runnerd/runnerd.json
+Environment=PYTHONUNBUFFERED=1
+SyslogIdentifier=runnerd
+
+# systemctl stop drains: SIGTERM goes to runnerd's main process alone (mixed). Sent to the whole control group, it
+# would also end the `multipass exec` sessions of the running jobs. runnerd's first SIGTERM drains it: idle runners are
+# deregistered, busy ones finish their job, and it exits 0.
+KillMode=mixed
+# No stop timeout: systemd never kills runnerd while a job runs. A drain ends when the last job does, and a job ends by
+# its workflow's timeout-minutes at the latest. A bound here would be a guess, and at its end systemd would SIGKILL
+# runnerd and the sessions under a job that an Auto Scaling group's termination hook (up to 48 hours) or an operator
+# was still waiting for. To stop without waiting, send a second SIGTERM:
+#   systemctl kill --kill-whom=main --signal=SIGTERM runnerd.service
+TimeoutStopSec=infinity
+
+# runnerd exits 1 when a slot stops on an error it can't retry, and when the slots' rules aren't loaded: start it again.
+# A drain exits 0, which isn't a failure. With 30 s between starts, systemd's start limit (5 in 10 s) never ends the
+# restarts.
+Restart=on-failure
+RestartSec=30
+
+[Install]
+WantedBy=multi-user.target
