@@ -5,7 +5,9 @@ Tests that pin what a Linux host's files (linux/) must keep, so that an edit tha
   through to the host, and the rule between slots, by the bridge's name or by the ports' names;
 - the loader: the order it loads them in, and its fallback;
 - the two systemd units: the rules load before Multipass starts, runnerd doesn't start without them, and a stop drains
-  runnerd instead of killing it.
+  runnerd instead of killing it;
+- the README's table of what goes where on a Linux host, which an image and configuration management install by: it
+  matches the paths the units and the loader name.
 
 The files are read as text: nothing here loads a rule or starts a unit, except the last test, which asks a real nft to
 check the files where there is one to ask (Linux, as root). The tests that run the loader need bash: on Windows they
@@ -14,6 +16,7 @@ are skipped.
 
 import fnmatch
 import ipaddress
+import json
 import os
 import pathlib
 import re
@@ -26,7 +29,8 @@ import pytest
 
 import runnerd
 
-LINUX = pathlib.Path(__file__).parent.parent / "linux"
+REPOSITORY = pathlib.Path(__file__).parent.parent
+LINUX = REPOSITORY / "linux"
 RULES_FILES = ["slots.nft", "slots-bridge-name.nft", "slots-bridge-ports.nft"]
 # The private IPv4 ranges a slot must not reach through the host, as tested.
 PRIVATE = ["10.0.0.0/8", "100.64.0.0/10", "169.254.0.0/16", "172.16.0.0/12", "192.168.0.0/16"]
@@ -385,6 +389,37 @@ def test_runnerd_runs_as_root_and_logs_to_the_journal():
     assert "User" not in service and "Group" not in service
     assert service.get("Type", ["simple"]) == ["simple"]
     assert words(sections["Install"], "WantedBy") == ["multi-user.target"]
+
+
+def test_the_readme_says_where_each_file_goes():
+    """
+    The README's table of what goes where on a Linux host names every file in linux/, and the paths in it are the
+    ones the loader, the units and the example config use; the setup's commands install each file from the clone.
+    """
+    readme = (REPOSITORY / "README.md").read_text(encoding="utf-8")
+    setup, table = readme.split("## Setup: Linux\n", 1)[1].split("### What goes where on a Linux host\n", 1)
+    table = table.split("\n## ", 1)[0]
+    where = dict(re.findall(r"^\| `([^`]+)`[^|]*\| `([^`]+)`[^|]*\|", table, re.MULTILINE))
+    assert sorted(name for name in where if name.startswith("linux/")) == sorted(
+        f"linux/{path.name}" for path in LINUX.iterdir()
+    )
+    for name in RULES_FILES:
+        assert where[f"linux/{name}"] == f"/etc/runnerd/{name}", "where the loader reads it"
+    assert unit(RULES_UNIT)["Service"]["ExecStart"] == [where["linux/runnerd-slot-rules"]]
+    for name in (RULES_UNIT, "runnerd.service"):
+        assert where[f"linux/{name}"] == f"/etc/systemd/system/{name}"
+    command = unit("runnerd.service")["Service"]["ExecStart"][0].split()
+    assert command[1] == "/root/runnerd/runnerd.py" and "| `/root/runnerd/` |" in table
+    assert command[command.index("--config") + 1] == where["ec2.json"]
+    example = json.loads((REPOSITORY / "ec2.json").read_text(encoding="utf-8"))
+    assert f"| `{example['token_file']}`, while the config has `token_file` | 0600 |" in table
+    assert example["cloud_init"] == "/root/runnerd/base.yaml"
+    for name in where:
+        assert f" /root/runnerd/{name} " in setup, f"the setup installs {name} from the clone"
+    assert (
+        "/usr/bin/install -m 0755 /root/runnerd/linux/runnerd-slot-rules /usr/local/sbin/runnerd-slot-rules\n" in setup
+    )
+    assert "/usr/bin/snap refresh --hold multipass\n" in setup
 
 
 def nft_can_check() -> bool:
