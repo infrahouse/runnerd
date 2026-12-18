@@ -4,14 +4,16 @@ Tests that pin what a Linux host's files (linux/) must keep, so that an edit tha
 - the slots' firewall rules, as they were tested on EC2 (SEC-92): the private set, IPv6 dropped, only DNS and DHCP let
   through to the host, and the rule between slots, by the bridge's name or by the ports' names;
 - the loader: the order it loads them in, and its fallback;
+- the check of Multipass's names for its bridge and its ports: it goes by the probe VM's own port, not by the stopped
+  slots' ports that stay on the bridge, and it passes only on the names the rules go by;
 - the two systemd units: the rules load before Multipass starts, neither Multipass nor runnerd starts without them,
   and a stop drains runnerd instead of killing it;
 - the README's Linux setup, and its table of what goes where on a host, which an image and configuration management
   install by: the paths are the ones the units and the loader name, and no job is taken before the setup's checks.
 
-The files are read as text: nothing here loads a rule or starts a unit, except the last test, which asks a real nft to
-check the files where there is one to ask (Linux, as root). The tests that run the loader need bash: on Windows they
-are skipped.
+The files are read as text: nothing here loads a rule, starts a unit or launches a VM, except the last test, which asks
+a real nft to check the files where there is one to ask (Linux, as root). The tests that run the loader or the names
+check need bash: on Windows they are skipped.
 """
 
 import fnmatch
@@ -37,7 +39,8 @@ RULES_FILES = ["slots.nft", "slots-bridge-name.nft", "slots-bridge-ports.nft"]
 PRIVATE = ["10.0.0.0/8", "100.64.0.0/10", "169.254.0.0/16", "172.16.0.0/12", "192.168.0.0/16"]
 MULTIPASSD = "snap.multipass.multipassd.service"
 RULES_UNIT = "runnerd-slot-rules.service"
-needs_bash = pytest.mark.skipif(sys.platform == "win32", reason="runs the loader, a bash script")
+NAMES_CHECK = "runnerd-check-names"
+needs_bash = pytest.mark.skipif(sys.platform == "win32", reason="runs a bash script of linux/")
 
 
 class RulesFile:
@@ -161,6 +164,80 @@ class Loader:  # pylint: disable=too-few-public-methods
         return loader, self.calls.read_text(encoding="utf-8").splitlines()
 
 
+class NamesCheck:  # pylint: disable=too-few-public-methods
+    """
+    linux/runnerd-check-names, run with a bridge and a multipass that touch nothing. The bridge prints the listings a
+    test gives it, the first before the launch and the second after it; multipass records its commands, and its launch
+    exits as the test says.
+    """
+
+    # The command that launches the probe VM, as the check runs it.
+    LAUNCH = "multipass launch noble --name runnerd-names --cpus 1 --memory 1G --disk 5G"
+    DELETE = "multipass delete --purge runnerd-names"
+
+    def __init__(self, directory: pathlib.Path) -> None:
+        """
+        :param directory: where the bridge and the multipass go, with the listings and the record of the calls.
+        """
+        self.directory = directory
+        self.calls = directory / "calls"
+        bridge = directory / "bridge"
+        bridge.write_text(
+            "#!/bin/bash\n"
+            f'echo "bridge $*" >> "{self.calls}"\n'
+            f'n=$(grep -c "^bridge " "{self.calls}")\n'
+            f'cat "{directory}/listing-$n"\n',
+            encoding="utf-8",
+        )
+        multipass = directory / "multipass"
+        multipass.write_text(
+            "#!/bin/bash\n"
+            f'echo "multipass $*" >> "{self.calls}"\n'
+            '[ "$1" = launch ] && exit "$LAUNCH_EXITS"\n'
+            "exit 0\n",
+            encoding="utf-8",
+        )
+        for program in (bridge, multipass):
+            program.chmod(0o755)
+
+    def run(
+        self, before: List[str], after: List[str], launch_exits: int = 0
+    ) -> Tuple[subprocess.CompletedProcess, List[str]]:
+        """
+        Runs the check.
+
+        :param before: what `bridge link show` prints before the launch, a line per port.
+        :param after: what it prints after the launch.
+        :param launch_exits: multipass launch's exit code.
+        :return: the finished check, and the commands it ran, a line each, in order.
+        """
+        for number, listing in enumerate((before, after), start=1):
+            (self.directory / f"listing-{number}").write_text(
+                "".join(f"{line}\n" for line in listing), encoding="utf-8"
+            )
+        self.calls.write_text("", encoding="utf-8")
+        env = dict(
+            os.environ,
+            RUNNERD_BRIDGE=str(self.directory / "bridge"),
+            RUNNERD_MULTIPASS=str(self.directory / "multipass"),
+            LAUNCH_EXITS=str(launch_exits),
+        )
+        check = subprocess.run(["bash", str(LINUX / NAMES_CHECK)], env=env, capture_output=True, text=True, check=False)
+        return check, [line.replace(str(self.directory) + "/", "") for line in self.calls.read_text().splitlines()]
+
+    @staticmethod
+    def port(index: int, name: str, bridge: str, state: str) -> str:
+        """
+        :param index: the port's interface index.
+        :param name: its name, as `bridge link show` prints it: tap-0a1b2c3d4e5, or tap-0a1b2c3d4e5@if2 for a veth.
+        :param bridge: the bridge it is on.
+        :param state: forwarding, disabled, learning, ...
+        :return: the port's line, as iproute2 6.1 (Ubuntu 24.04) prints it.
+        """
+        flags = "BROADCAST,MULTICAST,UP,LOWER_UP" if state == "forwarding" else "NO-CARRIER,BROADCAST,MULTICAST,UP"
+        return f"{index}: {name}: <{flags}> mtu 1500 master {bridge} state {state} priority 32 cost 100 "
+
+
 class Readme:  # pylint: disable=too-few-public-methods
     """The README's Linux sections: the setup's steps, and the table of what goes where on a host."""
 
@@ -196,6 +273,25 @@ def fixture_loader(tmp_path: pathlib.Path) -> Loader:
     :return: the loader, with an nft that loads nothing.
     """
     return Loader(tmp_path)
+
+
+@pytest.fixture(name="names")
+def fixture_names(tmp_path: pathlib.Path) -> NamesCheck:
+    """
+    :return: the names check, with a bridge and a multipass that touch nothing.
+    """
+    return NamesCheck(tmp_path)
+
+
+# The ports on Multipass's bridge after the setup's step 6: three slots built and stopped. Multipass keeps a stopped
+# VM's port on the bridge, down, until the VM is deleted.
+STOPPED_SLOTS = [
+    NamesCheck.port(5, "tap-5f0c1d2e3a4", "mpqemubrzone1", "disabled"),
+    NamesCheck.port(6, "tap-6a7b8c9d0e1", "mpqemubrzone1", "disabled"),
+    NamesCheck.port(7, "tap-7f6e5d4c3b2", "mpqemubrzone1", "disabled"),
+]
+# The probe VM's port, once its launch has returned.
+PROBE = NamesCheck.port(9, "tap-0a1b2c3d4e5", "mpqemubrzone1", "forwarding")
 
 
 def test_inet_table_is_the_one_tested() -> None:
@@ -491,8 +587,13 @@ def test_the_readme_says_where_each_file_goes() -> None:
     example = json.loads((REPOSITORY / "ec2.json").read_text(encoding="utf-8"))
     assert f"| `{example['token_file']}`, while the config has `token_file` | 0600 |" in readme.table
     assert example["cloud_init"] == "/root/runnerd/base.yaml"
+    # Run from the clone, where an upgrade's pull brings its new version: not installed.
+    assert where[f"linux/{NAMES_CHECK}"] == f"/root/runnerd/linux/{NAMES_CHECK}"
+    assert f"| `/root/runnerd/linux/{NAMES_CHECK}`, run from the clone | 0755 |" in readme.table
+    assert f"\n   /root/runnerd/linux/{NAMES_CHECK}\n" in readme.setup
     for name in where:
-        assert f" /root/runnerd/{name} " in readme.setup, f"the setup installs {name} from the clone"
+        if name != f"linux/{NAMES_CHECK}":
+            assert f" /root/runnerd/{name} " in readme.setup, f"the setup installs {name} from the clone"
     assert (
         "/usr/bin/install -m 0755 /root/runnerd/linux/runnerd-slot-rules /usr/local/sbin/runnerd-slot-rules\n"
         in readme.setup
@@ -502,18 +603,140 @@ def test_the_readme_says_where_each_file_goes() -> None:
 def test_the_setup_takes_no_job_before_its_checks() -> None:
     """
     In the README's setup the snap's refreshes are held, and runnerd's unit is enabled only after the rules' unit is
-    (which is what makes multipassd require the rules) and after a VM of the operator's own has shown that this
-    Multipass names its bridge and ports as the rules expect.
+    (which is what makes multipassd require the rules), after the slots are built, and after the names check has
+    shown that this Multipass names its bridge and ports as the rules expect.
     """
     setup = Readme().setup
     steps = [
         "/usr/bin/snap refresh --hold multipass\n",
         "/usr/bin/systemctl enable --now runnerd-slot-rules.service\n",
-        "/usr/sbin/bridge link show | /usr/bin/grep -E '^[0-9]+: tap-[^ ]+ .* master mpqemubr'\n",
+        "/usr/bin/python3 /root/runnerd/runnerd.py build --config /etc/runnerd/runnerd.json\n",
+        f"   /root/runnerd/linux/{NAMES_CHECK}\n",
         "/usr/bin/systemctl enable --now runnerd.service\n",
     ]
-    assert [setup.count(step) for step in steps] == [1, 1, 1, 1]
+    assert [setup.count(step) for step in steps] == [1, 1, 1, 1, 1]
     assert sorted(steps, key=setup.index) == steps
+    assert "bridge link show |" not in setup, "a grep of the bridge's ports takes the stopped slots' for the probe's"
+
+
+def test_the_names_check_goes_by_the_rules_names() -> None:
+    """
+    The names check passes on the names the rules go by, and on no others: a port named like the rules' tap-* on a
+    bridge named like their mpqemubr*. It stops at the first command that fails, and names its probe VM as the README
+    does.
+    """
+    script = (LINUX / NAMES_CHECK).read_text(encoding="utf-8")
+    patterns = set()
+    for name in RULES_FILES:
+        for chain in RulesFile(name).chains.values():
+            patterns.update(re.findall(r'"([^"]+)"', " ".join(chain)))
+    assert set(re.findall(r"^    (\S+\*)\) ;;$", script, re.MULTILINE)) == patterns
+    assert script.startswith("#!/bin/bash\n")
+    assert "\nset -euo pipefail\n" in script
+    assert "bridge=${RUNNERD_BRIDGE:-/usr/sbin/bridge}" in script
+    assert "multipass=${RUNNERD_MULTIPASS:-/snap/bin/multipass}" in script
+    assert "\nprobe=runnerd-names\n" in script
+
+
+@needs_bash
+def test_the_names_check_can_run_from_the_clone() -> None:
+    """The README runs the names check by its path in the clone: the file is executable there."""
+    assert os.access(LINUX / NAMES_CHECK, os.X_OK)
+
+
+@needs_bash
+def test_the_names_check_finds_the_probes_port(names: NamesCheck) -> None:
+    """
+    After the setup's build, the bridge has the three stopped slots' ports, down. The check launches its VM, finds the
+    one forwarding port that the launch added, says it is named as the rules expect, and deletes the VM.
+    """
+    check, calls = names.run(STOPPED_SLOTS, STOPPED_SLOTS + [PROBE])
+    assert check.returncode == 0, check.stderr
+    assert check.stdout.strip().endswith(
+        "runnerd-names's port is tap-0a1b2c3d4e5, on mpqemubrzone1: the names are those the slots' firewall rules expect"
+    )
+    assert calls == ["bridge link show", NamesCheck.LAUNCH, "bridge link show", NamesCheck.DELETE]
+
+
+@needs_bash
+def test_the_stopped_slots_ports_dont_pass_the_check(names: NamesCheck) -> None:
+    """
+    A launch that leaves the bridge as it was fails the check, though the stopped slots' ports there are named tap-...
+    on mpqemubr...: a grep of `bridge link show` would have passed it. The probe's port is what must be there.
+    """
+    check, calls = names.run(STOPPED_SLOTS, STOPPED_SLOTS)
+    assert check.returncode == 1
+    assert "the launch of runnerd-names added 0 forwarding bridge ports, not 1: none" in check.stderr
+    assert "Don't start runnerd" in check.stderr
+    assert calls[-1] == NamesCheck.DELETE
+
+
+@needs_bash
+def test_a_port_that_forwarded_before_doesnt_count(names: NamesCheck) -> None:
+    """A port that forwarded before the launch (a slot running, say) isn't the probe's: the new one is."""
+    running = NamesCheck.port(4, "tap-4d3c2b1a0f9", "mpqemubrzone1", "forwarding")
+    check, _ = names.run([running] + STOPPED_SLOTS, [running] + STOPPED_SLOTS + [PROBE])
+    assert check.returncode == 0, check.stderr
+    assert "port is tap-0a1b2c3d4e5, on mpqemubrzone1" in check.stdout
+
+
+@needs_bash
+def test_a_veths_name_is_read_without_its_peer(names: NamesCheck) -> None:
+    """iproute2 prints a veth's name with its peer (tap-...@if2): the check reads the name before the @."""
+    check, _ = names.run(
+        STOPPED_SLOTS, STOPPED_SLOTS + [NamesCheck.port(9, "tap-0a1b2c3d4e5@if2", "mpqemubrzone1", "forwarding")]
+    )
+    assert check.returncode == 0, check.stderr
+    assert "port is tap-0a1b2c3d4e5, on mpqemubrzone1" in check.stdout
+
+
+@needs_bash
+@pytest.mark.parametrize(
+    "added, says",
+    [
+        (
+            [NamesCheck.port(9, "vnet3", "mpqemubrzone1", "forwarding")],
+            "runnerd-names's port is vnet3, on mpqemubrzone1: not named tap-...",
+        ),
+        (
+            [NamesCheck.port(9, "tap-0a1b2c3d4e5", "virbr0", "forwarding")],
+            "runnerd-names's port is tap-0a1b2c3d4e5, on virbr0: the bridge isn't named mpqemubr...",
+        ),
+        (
+            [PROBE, NamesCheck.port(10, "tap-1b2c3d4e5f6", "mpqemubrzone2", "forwarding")],
+            "added 2 forwarding bridge ports, not 1: tap-0a1b2c3d4e5 on mpqemubrzone1, tap-1b2c3d4e5f6 on mpqemubrzone2",
+        ),
+        (
+            [NamesCheck.port(9, "tap-0a1b2c3d4e5", "mpqemubrzone1", "learning")],
+            "added 0 forwarding bridge ports, not 1: none",
+        ),
+    ],
+    ids=["another-port-name", "another-bridge-name", "two-new-ports", "a-port-that-doesnt-forward"],
+)
+def test_the_names_check_fails_on_anything_else(names: NamesCheck, added: List[str], says: str) -> None:
+    """A port by another name, on a bridge by another name, two new ports, or none that forwards: exit 1, VM deleted."""
+    check, calls = names.run(STOPPED_SLOTS, STOPPED_SLOTS + added)
+    assert check.returncode == 1
+    assert says in check.stderr
+    assert calls == ["bridge link show", NamesCheck.LAUNCH, "bridge link show", NamesCheck.DELETE]
+
+
+@needs_bash
+def test_a_failed_launch_fails_the_names_check(names: NamesCheck) -> None:
+    """A launch that fails checks nothing: exit 1, and whatever the launch left of the VM is deleted."""
+    check, calls = names.run(STOPPED_SLOTS, STOPPED_SLOTS + [PROBE], launch_exits=2)
+    assert check.returncode == 1
+    assert "multipass launch runnerd-names failed (see above), so the names weren't checked" in check.stderr
+    assert calls == ["bridge link show", NamesCheck.LAUNCH, NamesCheck.DELETE]
+
+
+@needs_bash
+def test_a_bridge_that_fails_fails_the_names_check(names: NamesCheck) -> None:
+    """When `bridge link show` fails, the check fails before it launches anything."""
+    (names.directory / "bridge").write_text("#!/bin/bash\necho 'bridge: cannot open netlink socket' >&2\nexit 1\n")
+    check, calls = names.run(STOPPED_SLOTS, STOPPED_SLOTS + [PROBE])
+    assert check.returncode != 0
+    assert NamesCheck.LAUNCH not in calls
 
 
 @pytest.mark.skipif(not RealNft.can_check(), reason="needs Linux, root and nft")
