@@ -5,7 +5,8 @@ Tests that pin what a Linux host's files (linux/) must keep, so that an edit tha
   through to the host, and the rule between slots, by the bridge's name or by the ports' names;
 - the loader: the order it loads them in, and its fallback;
 - the check of Multipass's names for its bridge and its ports: it goes by the probe VM's own port, not by the stopped
-  slots' ports that stay on the bridge, and it passes only on the names the rules go by;
+  slots' ports that stay on the bridge, it passes only on the names the rules go by, and it deletes no VM but the one
+  its own launch made;
 - the two systemd units: the rules load before Multipass starts, neither Multipass nor runnerd starts without them,
   and a stop drains runnerd instead of killing it;
 - the README's Linux setup, and its table of what goes where on a host, which an image and configuration management
@@ -25,7 +26,7 @@ import re
 import shutil
 import subprocess
 import sys
-from typing import Dict, List, Tuple
+from typing import Dict, List, Optional, Tuple
 
 import pytest
 
@@ -168,12 +169,15 @@ class NamesCheck:  # pylint: disable=too-few-public-methods
     """
     linux/runnerd-check-names, run with a bridge and a multipass that touch nothing. The bridge prints the listings a
     test gives it, the first before the launch and the second after it; multipass records its commands, and its launch
-    exits as the test says.
+    and its delete exit as the test says.
+
+    The check names its VM afresh for each run: run() puts PROBE in its place, in the commands and in the output.
     """
 
-    # The command that launches the probe VM, as the check runs it.
-    LAUNCH = "multipass launch noble --name runnerd-names --cpus 1 --memory 1G --disk 5G"
-    DELETE = "multipass delete --purge runnerd-names"
+    PROBE = "runnerd-names-<id>"
+    # The commands that launch and delete the probe VM, as the check runs them.
+    LAUNCH = f"multipass launch noble --name {PROBE} --cpus 1 --memory 1G --disk 5G"
+    DELETE = f"multipass delete --purge {PROBE}"
 
     def __init__(self, directory: pathlib.Path) -> None:
         """
@@ -193,15 +197,24 @@ class NamesCheck:  # pylint: disable=too-few-public-methods
         multipass.write_text(
             "#!/bin/bash\n"
             f'echo "multipass $*" >> "{self.calls}"\n'
-            '[ "$1" = launch ] && exit "$LAUNCH_EXITS"\n'
+            'case "$1" in\n'
+            "    launch)\n"
+            '        [ "$LAUNCH_EXITS" = 0 ] || echo "launch failed: instance \\"$4\\" already exists" >&2\n'
+            '        exit "$LAUNCH_EXITS" ;;\n'
+            "    delete)\n"
+            '        [ "$DELETE_EXITS" = 0 ] || echo "delete failed: cannot connect to the multipass socket" >&2\n'
+            '        exit "$DELETE_EXITS" ;;\n'
+            "esac\n"
             "exit 0\n",
             encoding="utf-8",
         )
         for program in (bridge, multipass):
             program.chmod(0o755)
+        # The name the last run gave its VM, as its launch command had it; None when it launched nothing.
+        self.probe: Optional[str] = None
 
     def run(
-        self, before: List[str], after: List[str], launch_exits: int = 0
+        self, before: List[str], after: List[str], launch_exits: int = 0, delete_exits: int = 0
     ) -> Tuple[subprocess.CompletedProcess, List[str]]:
         """
         Runs the check.
@@ -209,7 +222,8 @@ class NamesCheck:  # pylint: disable=too-few-public-methods
         :param before: what `bridge link show` prints before the launch, a line per port.
         :param after: what it prints after the launch.
         :param launch_exits: multipass launch's exit code.
-        :return: the finished check, and the commands it ran, a line each, in order.
+        :param delete_exits: multipass delete's exit code.
+        :return: the finished check, and the commands it ran, a line each, in order: both with PROBE for the VM's name.
         """
         for number, listing in enumerate((before, after), start=1):
             (self.directory / f"listing-{number}").write_text(
@@ -221,9 +235,25 @@ class NamesCheck:  # pylint: disable=too-few-public-methods
             RUNNERD_BRIDGE=str(self.directory / "bridge"),
             RUNNERD_MULTIPASS=str(self.directory / "multipass"),
             LAUNCH_EXITS=str(launch_exits),
+            DELETE_EXITS=str(delete_exits),
         )
         check = subprocess.run(["bash", str(LINUX / NAMES_CHECK)], env=env, capture_output=True, text=True, check=False)
-        return check, [line.replace(str(self.directory) + "/", "") for line in self.calls.read_text().splitlines()]
+        calls = [line.replace(str(self.directory) + "/", "") for line in self.calls.read_text().splitlines()]
+        launched = [re.fullmatch(r"multipass launch noble --name (\S+) .*", call) for call in calls]
+        names = [match.group(1) for match in launched if match]
+        assert len(names) <= 1, calls
+        self.probe = names[0] if names else None
+        if self.probe is None:
+            return check, calls
+        assert re.fullmatch(r"runnerd-names-[0-9a-f]{8}", self.probe), self.probe
+
+        def anonymous(said: str) -> str:
+            return said.replace(self.probe, self.PROBE)
+
+        check = subprocess.CompletedProcess(
+            check.args, check.returncode, anonymous(check.stdout), anonymous(check.stderr)
+        )
+        return check, [anonymous(call) for call in calls]
 
     @staticmethod
     def port(index: int, name: str, bridge: str, state: str) -> str:
@@ -635,7 +665,7 @@ def test_the_names_check_goes_by_the_rules_names() -> None:
     assert "\nset -euo pipefail\n" in script
     assert "bridge=${RUNNERD_BRIDGE:-/usr/sbin/bridge}" in script
     assert "multipass=${RUNNERD_MULTIPASS:-/snap/bin/multipass}" in script
-    assert "\nprobe=runnerd-names\n" in script
+    assert '\nprobe=runnerd-names-$(printf \'%04x%04x\' "$RANDOM" "$RANDOM")\n' in script
 
 
 @needs_bash
@@ -653,7 +683,7 @@ def test_the_names_check_finds_the_probes_port(names: NamesCheck) -> None:
     check, calls = names.run(STOPPED_SLOTS, STOPPED_SLOTS + [PROBE])
     assert check.returncode == 0, check.stderr
     assert check.stdout.strip().endswith(
-        "runnerd-names's port is tap-0a1b2c3d4e5, on mpqemubrzone1: "
+        "runnerd-names-<id>'s port is tap-0a1b2c3d4e5, on mpqemubrzone1: "
         "the names are those the slots' firewall rules expect"
     )
     assert calls == ["bridge link show", NamesCheck.LAUNCH, "bridge link show", NamesCheck.DELETE]
@@ -667,7 +697,7 @@ def test_the_stopped_slots_ports_dont_pass_the_check(names: NamesCheck) -> None:
     """
     check, calls = names.run(STOPPED_SLOTS, STOPPED_SLOTS)
     assert check.returncode == 1
-    assert "the launch of runnerd-names added 0 forwarding bridge ports, not 1: none" in check.stderr
+    assert "the launch of runnerd-names-<id> added 0 forwarding bridge ports, not 1: none" in check.stderr
     assert "Don't start runnerd" in check.stderr
     assert calls[-1] == NamesCheck.DELETE
 
@@ -697,11 +727,11 @@ def test_a_veths_name_is_read_without_its_peer(names: NamesCheck) -> None:
     [
         (
             [NamesCheck.port(9, "vnet3", "mpqemubrzone1", "forwarding")],
-            "runnerd-names's port is vnet3, on mpqemubrzone1: not named tap-...",
+            "runnerd-names-<id>'s port is vnet3, on mpqemubrzone1: not named tap-...",
         ),
         (
             [NamesCheck.port(9, "tap-0a1b2c3d4e5", "virbr0", "forwarding")],
-            "runnerd-names's port is tap-0a1b2c3d4e5, on virbr0: the bridge isn't named mpqemubr...",
+            "runnerd-names-<id>'s port is tap-0a1b2c3d4e5, on virbr0: the bridge isn't named mpqemubr...",
         ),
         (
             [PROBE, NamesCheck.port(10, "tap-1b2c3d4e5f6", "mpqemubrzone2", "forwarding")],
@@ -724,21 +754,64 @@ def test_the_names_check_fails_on_anything_else(names: NamesCheck, added: List[s
 
 
 @needs_bash
-def test_a_failed_launch_fails_the_names_check(names: NamesCheck) -> None:
-    """A launch that fails checks nothing: exit 1, and whatever the launch left of the VM is deleted."""
-    check, calls = names.run(STOPPED_SLOTS, STOPPED_SLOTS + [PROBE], launch_exits=2)
+def test_each_run_names_its_vm_afresh(names: NamesCheck) -> None:
+    """
+    Each run names its VM afresh (runnerd-names-<8 hex digits>), so that it can't take another VM, a check that runs
+    beside it included, for its own; and it deletes the VM it launched, by that name.
+    """
+    seen = set()
+    for _ in range(3):
+        check, calls = names.run(STOPPED_SLOTS, STOPPED_SLOTS + [PROBE])
+        assert check.returncode == 0, check.stderr
+        assert calls[-1] == NamesCheck.DELETE
+        seen.add(names.probe)
+    assert len(seen) == 3
+
+
+@needs_bash
+@pytest.mark.parametrize("exits", [1, 2], ids=["launch-fails", "the-name-is-taken"])
+def test_a_failed_launch_deletes_nothing(names: NamesCheck, exits: int) -> None:
+    """
+    A launch that fails checks nothing, and may have met a VM of the same name, or left its own half-made: the check
+    deletes nothing it can't tell is its own. It fails, and names the VM for someone to look at.
+    """
+    check, calls = names.run(STOPPED_SLOTS, STOPPED_SLOTS + [PROBE], launch_exits=exits)
     assert check.returncode == 1
-    assert "multipass launch runnerd-names failed (see above), so the names weren't checked" in check.stderr
-    assert calls == ["bridge link show", NamesCheck.LAUNCH, NamesCheck.DELETE]
+    assert "multipass launch runnerd-names-<id> failed (see above), so the names weren't checked" in check.stderr
+    assert "if multipass list shows runnerd-names-<id>, look at it" in check.stderr
+    assert calls == ["bridge link show", NamesCheck.LAUNCH]
 
 
 @needs_bash
 def test_a_bridge_that_fails_fails_the_names_check(names: NamesCheck) -> None:
-    """When `bridge link show` fails, the check fails before it launches anything."""
+    """When `bridge link show` fails, the check fails before it launches anything, and deletes nothing."""
     (names.directory / "bridge").write_text("#!/bin/bash\necho 'bridge: cannot open netlink socket' >&2\nexit 1\n")
     check, calls = names.run(STOPPED_SLOTS, STOPPED_SLOTS + [PROBE])
     assert check.returncode != 0
-    assert NamesCheck.LAUNCH not in calls
+    assert not [call for call in calls if call.startswith("multipass")]
+    assert "runnerd-names" not in check.stderr
+
+
+@needs_bash
+def test_a_failed_delete_fails_the_names_check(names: NamesCheck) -> None:
+    """
+    When the VM it launched can't be deleted, the check fails, though the names were right, and names the VM it left:
+    an image must not be made with it, nor the host serve jobs beside it.
+    """
+    check, calls = names.run(STOPPED_SLOTS, STOPPED_SLOTS + [PROBE], delete_exits=1)
+    assert check.returncode == 1
+    assert "the names are those the slots' firewall rules expect" in check.stdout
+    assert "multipass delete --purge runnerd-names-<id> failed (see above): the VM is left" in check.stderr
+    assert calls == ["bridge link show", NamesCheck.LAUNCH, "bridge link show", NamesCheck.DELETE]
+
+
+@needs_bash
+def test_a_failed_delete_after_a_failed_check(names: NamesCheck) -> None:
+    """A check that fails, and then can't delete its VM, says both, and fails."""
+    check, _ = names.run(STOPPED_SLOTS, STOPPED_SLOTS, delete_exits=1)
+    assert check.returncode == 1
+    assert "added 0 forwarding bridge ports, not 1: none" in check.stderr
+    assert "multipass delete --purge runnerd-names-<id> failed (see above): the VM is left" in check.stderr
 
 
 @pytest.mark.skipif(not RealNft.can_check(), reason="needs Linux, root and nft")
