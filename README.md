@@ -529,10 +529,9 @@ config and the token: `build` needs a config, but never reads the token.
   shutdown of the host, except that systemd forces one that takes over 30 minutes, whatever still runs. runnerd's log
   is the journal's: `journalctl --unit runnerd.service`.
 - On Linux, Multipass changes only when you refresh it, since the setup holds the snap's refreshes. To move to a new
-  Multipass: stop runnerd, run `snap refresh --unhold multipass`, `snap refresh multipass` and
-  `snap refresh --hold multipass`, and start runnerd. Then check, while a slot runs, that `ip -brief link` still
-  shows a bridge named `mpqemubr...` and the slots' ports named `tap-...`: the firewall rules go by those names (see
-  Security).
+  Multipass: stop runnerd, run `snap refresh multipass` (naming the snap refreshes it in spite of the hold, which
+  stays), and start runnerd. Then check, while a slot runs, that `ip -brief link` still shows a bridge named
+  `mpqemubr...` and the slots' ports named `tap-...`: the firewall rules go by those names (see Security).
 - Rebuild the slots (`build --force`, with runnerd stopped) when GitHub releases a new runner (bump the version and
   both SHA-256s in `base.yaml` first), and once a month for Ubuntu's security updates. Between rebuilds every job
   boots the same snapshot, so its packages get no newer. A runner that is behind updates itself at the start of every
