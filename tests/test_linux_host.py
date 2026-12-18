@@ -653,7 +653,8 @@ def test_the_names_check_finds_the_probes_port(names: NamesCheck) -> None:
     check, calls = names.run(STOPPED_SLOTS, STOPPED_SLOTS + [PROBE])
     assert check.returncode == 0, check.stderr
     assert check.stdout.strip().endswith(
-        "runnerd-names's port is tap-0a1b2c3d4e5, on mpqemubrzone1: the names are those the slots' firewall rules expect"
+        "runnerd-names's port is tap-0a1b2c3d4e5, on mpqemubrzone1: "
+        "the names are those the slots' firewall rules expect"
     )
     assert calls == ["bridge link show", NamesCheck.LAUNCH, "bridge link show", NamesCheck.DELETE]
 
@@ -704,7 +705,8 @@ def test_a_veths_name_is_read_without_its_peer(names: NamesCheck) -> None:
         ),
         (
             [PROBE, NamesCheck.port(10, "tap-1b2c3d4e5f6", "mpqemubrzone2", "forwarding")],
-            "added 2 forwarding bridge ports, not 1: tap-0a1b2c3d4e5 on mpqemubrzone1, tap-1b2c3d4e5f6 on mpqemubrzone2",
+            "added 2 forwarding bridge ports, not 1: "
+            "tap-0a1b2c3d4e5 on mpqemubrzone1, tap-1b2c3d4e5f6 on mpqemubrzone2",
         ),
         (
             [NamesCheck.port(9, "tap-0a1b2c3d4e5", "mpqemubrzone1", "learning")],
