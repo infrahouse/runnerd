@@ -2,6 +2,7 @@
 
 import json
 import pathlib
+from typing import Callable
 
 import pytest
 
@@ -22,7 +23,7 @@ def test_config_defaults(config_path, tmp_path):
     assert config.slot_names() == ["mac-1", "mac-2"]
 
 
-def test_cloud_init_by_its_full_path(config_path, tmp_path):
+def test_cloud_init_by_its_full_path(config_path: Callable[..., str], tmp_path: pathlib.Path) -> None:
     """
     cloud_init is relative to the config file, or a full path: for a config that isn't beside base.yaml, as on a Linux
     host, whose config is in /etc/runnerd.
@@ -34,13 +35,13 @@ def test_cloud_init_by_its_full_path(config_path, tmp_path):
 
 
 @pytest.mark.parametrize("example", ["mac.json", "windows.json", "ec2.json"])
-def test_example_configs_load(example):
+def test_example_configs_load(example: str) -> None:
     """Each example config is one runnerd takes."""
     config = Config(str(REPOSITORY / example))
     assert config.slot_names()[0] == f"{config.host}-1"
 
 
-def test_ec2_example():
+def test_ec2_example() -> None:
     """
     ec2.json, the example for an EC2 host: 3 slots of 2 vCPUs and 4G, which is what EC2 ran on m7i-flex.xlarge; the
     labels of a pool that takes over the jobs of runners registered the usual way; the token in a file that is root's;
@@ -56,7 +57,7 @@ def test_ec2_example():
     assert raw["cloud_init"] == "/root/runnerd/base.yaml"
 
 
-def test_base_yaml_sets_utc():
+def test_base_yaml_sets_utc() -> None:
     """A slot's clock is UTC, whatever the host's time zone: base.yaml sets it."""
     lines = (REPOSITORY / "base.yaml").read_text(encoding="utf-8").splitlines()
     assert "timezone: Etc/UTC" in lines

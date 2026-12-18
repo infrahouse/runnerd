@@ -4,10 +4,10 @@ Tests that pin what a Linux host's files (linux/) must keep, so that an edit tha
 - the slots' firewall rules, as they were tested on EC2 (SEC-92): the private set, IPv6 dropped, only DNS and DHCP let
   through to the host, and the rule between slots, by the bridge's name or by the ports' names;
 - the loader: the order it loads them in, and its fallback;
-- the two systemd units: the rules load before Multipass starts, runnerd doesn't start without them, and a stop drains
-  runnerd instead of killing it;
-- the README's table of what goes where on a Linux host, which an image and configuration management install by: it
-  matches the paths the units and the loader name.
+- the two systemd units: the rules load before Multipass starts, neither Multipass nor runnerd starts without them,
+  and a stop drains runnerd instead of killing it;
+- the README's Linux setup, and its table of what goes where on a host, which an image and configuration management
+  install by: the paths are the ones the units and the loader name, and no job is taken before the setup's checks.
 
 The files are read as text: nothing here loads a rule or starts a unit, except the last test, which asks a real nft to
 check the files where there is one to ask (Linux, as root). The tests that run the loader need bash: on Windows they
@@ -23,11 +23,12 @@ import re
 import shutil
 import subprocess
 import sys
-from typing import Dict, List, NamedTuple
+from typing import Dict, List, Tuple
 
 import pytest
 
 import runnerd
+from runnerd import SlotRules
 
 REPOSITORY = pathlib.Path(__file__).parent.parent
 LINUX = REPOSITORY / "linux"
@@ -39,79 +40,167 @@ RULES_UNIT = "runnerd-slot-rules.service"
 needs_bash = pytest.mark.skipif(sys.platform == "win32", reason="runs the loader, a bash script")
 
 
-class Rules(NamedTuple):
-    """One of linux/*.nft, without its comments."""
+class RulesFile:
+    """One of linux/*.nft, without its comments: the statements before its table, and the table's sets and chains."""
 
-    # The statements before the table's block.
-    before: List[str]
-    family: str
-    table: str
-    # By name: the lines of each set and of each chain, in order.
-    sets: Dict[str, List[str]]
-    chains: Dict[str, List[str]]
+    def __init__(self, name: str) -> None:
+        """
+        :param name: the file, in linux/.
+        """
+        self.path = LINUX / name
+        lines = [line.strip() for line in self.path.read_text(encoding="utf-8").splitlines()]
+        # Every line that isn't blank or a comment.
+        self.statements: List[str] = [line for line in lines if line and not line.startswith("#")]
+        opening = next(i for i, line in enumerate(self.statements) if re.fullmatch(r"table \w+ \w+ \{", line))
+        # The statements before the table's block.
+        self.before: List[str] = self.statements[:opening]
+        _, self.family, self.table, _ = self.statements[opening].split()
+        # By name: the lines of each set and of each chain, in order.
+        self.sets: Dict[str, List[str]] = {}
+        self.chains: Dict[str, List[str]] = {}
+        block = None
+        for line in self.statements[opening + 1 :]:
+            header = re.fullmatch(r"(set|chain) (\w+) \{", line)
+            if header:
+                assert block is None, f"{name}: {line} inside another block"
+                block = (self.sets if header.group(1) == "set" else self.chains).setdefault(header.group(2), [])
+            elif line == "}":
+                block = None
+            else:
+                assert block is not None, f"{name}: {line!r} is in no set or chain"
+                block.append(line)
+        assert self.statements[-1] == "}", name
+        assert self.statements.count("}") == 1 + len(self.sets) + len(self.chains), name
+
+    def rules(self, chain: str) -> List[str]:
+        """
+        :param chain: one of the table's chains.
+        :return: the chain's rules, in order: its lines after the one with its hook.
+        """
+        return self.chains[chain][1:]
+
+    def private(self) -> List[str]:
+        """
+        :return: the elements of the table's set, private.
+        """
+        return re.fullmatch(r"elements = \{ (.+) \}", self.sets["private"][2]).group(1).split(", ")
 
 
-def rules(name: str) -> Rules:
+class UnitFile:
+    """One of linux/*.service: its settings, by section."""
+
+    def __init__(self, name: str) -> None:
+        """
+        :param name: the file, in linux/.
+        """
+        # By section and setting: the setting's values, one per line that sets it, as systemd adds them up.
+        self.sections: Dict[str, Dict[str, List[str]]] = {}
+        section = None
+        for line in (LINUX / name).read_text(encoding="utf-8").splitlines():
+            line = line.strip()
+            if not line or line.startswith(("#", ";")):
+                continue
+            if line.startswith("["):
+                section = self.sections.setdefault(line.strip("[]"), {})
+                continue
+            key, _, value = line.partition("=")
+            assert section is not None and value, f"{name}: {line!r}"
+            section.setdefault(key.strip(), []).append(value.strip())
+
+    def values(self, section: str, key: str) -> List[str]:
+        """
+        :param section: Unit, Service or Install.
+        :param key: a setting.
+        :return: the setting's values, one per line that sets it; none when no line does.
+        """
+        return self.sections[section].get(key, [])
+
+    def words(self, section: str, key: str) -> List[str]:
+        """
+        :param section: Unit, Service or Install.
+        :param key: a setting that lists units, such as After.
+        :return: the units it lists, over all the lines that set it.
+        """
+        return [word for value in self.values(section, key) for word in value.split()]
+
+
+class Loader:  # pylint: disable=too-few-public-methods
     """
-    Reads a rules file: the statements before its table, and the table's sets and chains.
-
-    :param name: the file, in linux/.
-    :return: what it holds, comments and blank lines left out.
+    linux/runnerd-slot-rules, run with an nft that loads nothing: it records the file it is given, and fails for the
+    files a test has it refuse.
     """
-    lines = [line.strip() for line in (LINUX / name).read_text(encoding="utf-8").splitlines()]
-    lines = [line for line in lines if line and not line.startswith("#")]
-    opening = next(index for index, line in enumerate(lines) if re.fullmatch(r"table \w+ \w+ \{", line))
-    _, family, table, _ = lines[opening].split()
-    blocks: Dict[str, Dict[str, List[str]]] = {"set": {}, "chain": {}}
-    block = None
-    for line in lines[opening + 1 :]:
-        header = re.fullmatch(r"(set|chain) (\w+) \{", line)
-        if header:
-            assert block is None, f"{name}: {line} inside another block"
-            block = blocks[header.group(1)].setdefault(header.group(2), [])
-        elif line == "}":
-            block = None
-        else:
-            assert block is not None, f"{name}: {line!r} is in no set or chain"
-            block.append(line)
-    assert lines[-1] == "}" and lines.count("}") == 1 + len(blocks["set"]) + len(blocks["chain"]), name
-    return Rules(lines[:opening], family, table, blocks["set"], blocks["chain"])
+
+    def __init__(self, directory: pathlib.Path) -> None:
+        """
+        :param directory: where the nft goes, and the record of its calls.
+        """
+        self.calls = directory / "calls"
+        self.nft = directory / "nft"
+        self.nft.write_text(
+            "#!/bin/bash\n"
+            f'echo "$*" >> "{self.calls}"\n'
+            '[ "$1" = -f ] || exit 64\n'
+            'for refused in $NFT_REFUSES; do [ "$(basename "$2")" = "$refused" ] && exit 1; done\n'
+            "exit 0\n",
+            encoding="utf-8",
+        )
+        self.nft.chmod(0o755)
+
+    def run(self, *refuses: str) -> Tuple[subprocess.CompletedProcess, List[str]]:
+        """
+        Runs the loader.
+
+        :param refuses: the rules files that nft fails for.
+        :return: the finished loader, and what nft was called with, a line per call, in order.
+        """
+        self.calls.write_text("", encoding="utf-8")
+        env = dict(os.environ, RUNNERD_NFT=str(self.nft), RUNNERD_RULES="/etc/runnerd", NFT_REFUSES=" ".join(refuses))
+        loader = subprocess.run(
+            ["bash", str(LINUX / "runnerd-slot-rules")], env=env, capture_output=True, text=True, check=False
+        )
+        return loader, self.calls.read_text(encoding="utf-8").splitlines()
 
 
-def unit(name: str) -> Dict[str, Dict[str, List[str]]]:
+class Readme:  # pylint: disable=too-few-public-methods
+    """The README's Linux sections: the setup's steps, and the table of what goes where on a host."""
+
+    def __init__(self) -> None:
+        text = (REPOSITORY / "README.md").read_text(encoding="utf-8")
+        self.setup, rest = text.split("## Setup: Linux\n", 1)[1].split("### What goes where on a Linux host\n", 1)
+        self.table = rest.split("\n## ", 1)[0]
+
+    def where(self) -> Dict[str, str]:
+        """
+        :return: by file in the repository, its path on the host, from the table's rows that name both.
+        """
+        return dict(re.findall(r"^\| `([^`]+)`[^|]*\| `([^`]+)`[^|]*\|", self.table, re.MULTILINE))
+
+
+class RealNft:  # pylint: disable=too-few-public-methods
+    """The host's own nft, for the one test that asks it."""
+
+    @staticmethod
+    def can_check() -> bool:
+        """
+        :return: whether a real nft can check the rules files here: on Linux, as root, with nft installed.
+        """
+        # os.geteuid: not on Windows.
+        geteuid = getattr(os, "geteuid", None)
+        on_linux_as_root = sys.platform.startswith("linux") and geteuid is not None and geteuid() == 0
+        return on_linux_as_root and shutil.which(runnerd.NFT) is not None
+
+
+@pytest.fixture(name="loader")
+def fixture_loader(tmp_path: pathlib.Path) -> Loader:
     """
-    Reads a systemd unit file.
-
-    :param name: the file, in linux/.
-    :return: by section and setting, the setting's values, one per line that sets it, as systemd adds them up.
+    :return: the loader, with an nft that loads nothing.
     """
-    sections: Dict[str, Dict[str, List[str]]] = {}
-    section = None
-    for line in (LINUX / name).read_text(encoding="utf-8").splitlines():
-        line = line.strip()
-        if not line or line.startswith(("#", ";")):
-            continue
-        if line.startswith("["):
-            section = sections.setdefault(line.strip("[]"), {})
-            continue
-        key, _, value = line.partition("=")
-        assert section is not None and value, f"{name}: {line!r}"
-        section.setdefault(key.strip(), []).append(value.strip())
-    return sections
+    return Loader(tmp_path)
 
 
-def words(settings: Dict[str, List[str]], key: str) -> List[str]:
-    """
-    :param settings: a unit's section.
-    :param key: a setting that lists units, such as After.
-    :return: the units it lists, over all the lines that set it.
-    """
-    return [word for value in settings.get(key, []) for word in value.split()]
-
-
-def test_inet_table_is_the_one_tested():
+def test_inet_table_is_the_one_tested() -> None:
     """slots.nft holds the inet table as SEC-92 tested it: its set and its two chains, rule for rule, in order."""
-    tested = rules("slots.nft")
+    tested = RulesFile("slots.nft")
     assert (tested.family, tested.table) == ("inet", "runnerd_slots")
     assert tested.sets == {
         "private": ["type ipv4_addr", "flags interval", "elements = { " + ", ".join(PRIVATE) + " }"],
@@ -132,16 +221,15 @@ def test_inet_table_is_the_one_tested():
     }
 
 
-def test_a_slot_reaches_no_private_address_through_the_host():
+def test_a_slot_reaches_no_private_address_through_the_host() -> None:
     """
     What a slot sends through the host to a private IPv4 address is dropped: the set covers the VPC and its resolver,
     the instance metadata service, the slots' own bridge and every other private range, and no public address.
     """
-    tested = rules("slots.nft")
-    elements = re.fullmatch(r"elements = \{ (.+) \}", tested.sets["private"][2]).group(1).split(", ")
-    assert sorted(elements) == sorted(PRIVATE)
-    assert 'iifname "mpqemubr*" ip daddr @private drop' in tested.chains["forward"]
-    private = [ipaddress.ip_network(element) for element in elements]
+    tested = RulesFile("slots.nft")
+    assert sorted(tested.private()) == sorted(PRIVATE)
+    assert 'iifname "mpqemubr*" ip daddr @private drop' in tested.rules("forward")
+    private = [ipaddress.ip_network(element) for element in tested.private()]
     for address in ("10.0.0.2", "10.97.0.1", "100.64.0.1", "169.254.169.254", "169.254.169.253", "172.31.0.2"):
         assert any(ipaddress.ip_address(address) in network for network in private), address
     for address in ("192.168.1.1", "172.16.0.1", "10.255.255.255"):
@@ -150,65 +238,65 @@ def test_a_slot_reaches_no_private_address_through_the_host():
         assert not any(ipaddress.ip_address(address) in network for network in private), address
 
 
-def test_a_slot_has_no_ipv6_through_the_host_or_to_it():
+def test_a_slot_has_no_ipv6_through_the_host_or_to_it() -> None:
     """IPv6 from a slot is dropped: through the host by the forward chain, to it by the input chain's last rule."""
-    tested = rules("slots.nft")
-    assert 'iifname "mpqemubr*" meta nfproto ipv6 drop' in tested.chains["forward"]
-    assert tested.chains["input"][-1] == 'iifname "mpqemubr*" drop', "of either protocol: the table is inet"
-    assert not [line for line in tested.chains["input"] if "ip6" in line or "ipv6" in line or "icmpv6" in line]
+    tested = RulesFile("slots.nft")
+    assert 'iifname "mpqemubr*" meta nfproto ipv6 drop' in tested.rules("forward")
+    assert tested.rules("input")[-1] == 'iifname "mpqemubr*" drop', "of either protocol: the table is inet"
+    assert not [line for line in tested.rules("input") if "ip6" in line or "ipv6" in line or "icmpv6" in line]
 
 
-def test_a_slot_reaches_the_host_for_dns_and_dhcp_only():
+def test_a_slot_reaches_the_host_for_dns_and_dhcp_only() -> None:
     """
     To the host itself a slot gets DNS (UDP and TCP 53) and DHCP (UDP 67) through, and the answers to what the host
     began. The chain's last rule drops the rest, and nothing is accepted after it or besides these.
     """
-    chain = rules("slots.nft").chains["input"]
-    assert chain[0] == "type filter hook input priority -10; policy accept;"
-    accepted = [line for line in chain[1:] if line.endswith(" accept")]
+    tested = RulesFile("slots.nft")
+    assert tested.chains["input"][0] == "type filter hook input priority -10; policy accept;"
+    accepted = [line for line in tested.rules("input") if line.endswith(" accept")]
     assert accepted == [
         'iifname "mpqemubr*" ct state established,related accept',
         'iifname "mpqemubr*" udp dport { 53, 67 } accept',
         'iifname "mpqemubr*" tcp dport 53 accept',
     ]
-    assert chain[1:] == accepted + ['iifname "mpqemubr*" drop']
+    assert tested.rules("input") == accepted + ['iifname "mpqemubr*" drop']
 
 
-def test_inet_chains_filter_only_the_slots_bridges():
+def test_inet_chains_filter_only_the_slots_bridges() -> None:
     """Every rule of the inet table is for what comes in on Multipass's bridges: the host's own traffic passes."""
-    tested = rules("slots.nft")
+    tested = RulesFile("slots.nft")
     for name, chain in tested.chains.items():
         assert chain[0] == f"type filter hook {name} priority -10; policy accept;"
-        for rule in chain[1:]:
+        for rule in tested.rules(name):
             assert rule.startswith('iifname "mpqemubr*" '), rule
 
 
-def test_between_slots_by_the_bridges_name():
+def test_between_slots_by_the_bridges_name() -> None:
     """slots-bridge-name.nft drops what one slot sends another, on the bridge, by the bridge's name."""
-    tested = rules("slots-bridge-name.nft")
+    tested = RulesFile("slots-bridge-name.nft")
     assert (tested.family, tested.table, tested.sets) == ("bridge", "runnerd_slots", {})
     assert tested.chains == {
         "forward": ["type filter hook forward priority 0; policy accept;", 'meta ibrname "mpqemubr*" drop'],
     }
 
 
-def test_between_slots_by_the_ports_names():
+def test_between_slots_by_the_ports_names() -> None:
     """slots-bridge-ports.nft, the fallback, is the same table with the rule by the ports' names."""
-    tested = rules("slots-bridge-ports.nft")
+    tested = RulesFile("slots-bridge-ports.nft")
     assert (tested.family, tested.table, tested.sets) == ("bridge", "runnerd_slots", {})
     assert tested.chains == {
         "forward": ["type filter hook forward priority 0; policy accept;", 'iifname "tap-*" oifname "tap-*" drop'],
     }
 
 
-def test_the_patterns_match_what_multipass_names_its_bridges_and_ports():
+def test_the_patterns_match_what_multipass_names_its_bridges_and_ports() -> None:
     """
     Multipass 1.17 names its bridges mpqemubrzone1 to 3 and a slot's port tap-<11 hex digits>: every interface the
     rules name matches those, and none matches an interface of the host's own.
     """
     patterns = set()
     for name in RULES_FILES:
-        for chain in rules(name).chains.values():
+        for chain in RulesFile(name).chains.values():
             patterns.update(re.findall(r'"([^"]+)"', " ".join(chain)))
     assert patterns == {"mpqemubr*", "tap-*"}
     for bridge in ("mpqemubrzone1", "mpqemubrzone2", "mpqemubrzone3"):
@@ -220,39 +308,49 @@ def test_the_patterns_match_what_multipass_names_its_bridges_and_ports():
 
 
 @pytest.mark.parametrize("name", RULES_FILES)
-def test_each_file_replaces_its_own_table_and_nothing_else(name):
+def test_each_file_replaces_its_own_table_and_nothing_else(name: str) -> None:
     """
     Each file deletes its table before it defines it, in one transaction, so that loading it again leaves the rules
     once. It touches no other table: no flush of the ruleset, which would take the host's other rules with it.
     """
-    tested = rules(name)
+    tested = RulesFile(name)
     assert tested.before == [
         f"table {tested.family} runnerd_slots",
         f"delete table {tested.family} runnerd_slots",
     ]
-    text = (LINUX / name).read_text(encoding="utf-8")
-    statements = [line.strip() for line in text.splitlines() if line.strip() and not line.strip().startswith("#")]
-    assert not [line for line in statements if line.startswith(("flush", "include", "add", "insert"))]
-    assert len([line for line in statements if line.startswith(("table", "delete"))]) == 3
+    assert not [line for line in tested.statements if line.startswith(("flush", "include", "add", "insert"))]
+    assert len([line for line in tested.statements if line.startswith(("table", "delete"))]) == 3
 
 
 @pytest.mark.parametrize("name", RULES_FILES)
-def test_runnerd_checks_for_what_the_files_load(name):
+def test_runnerd_checks_for_what_the_files_load(name: str) -> None:
     """
-    What `run` checks for (runnerd.SLOT_RULES_TABLE and SLOT_RULES_DROPS) is what the files load: the table's name,
-    each chain on the hook it is named after, and as many rules that drop as the chain has.
+    What `run` checks for (SlotRules.shipped(), SLOT_RULES_TABLE and SLOT_RULES_PRIVATE) is what the file loads: the
+    table's name, the set's elements, each chain's hook, priority and policy, and each rule, in the file's order.
     """
-    tested = rules(name)
+    tested = RulesFile(name)
     assert tested.table == runnerd.SLOT_RULES_TABLE
-    shipped = runnerd.SLOT_RULES_DROPS[tested.family]
+    shipped = SlotRules.shipped()[tested.family]
     assert sorted(tested.chains) == sorted(shipped)
     for chain, lines in tested.chains.items():
-        assert f" hook {chain} " in lines[0]
-        assert len([line for line in lines[1:] if line.endswith(" drop")]) == shipped[chain], chain
-    assert sorted(runnerd.SLOT_RULES_DROPS) == ["bridge", "inet"]
+        assert lines[0] == f"type filter hook {chain} priority {shipped[chain].priority}; policy accept;"
+        assert len(tested.rules(chain)) == len(shipped[chain].rules), chain
+        for line, either in zip(tested.rules(chain), shipped[chain].rules):
+            assert line in [rule.text for rule in either]
+    if tested.family == "inet":
+        assert tested.private() == runnerd.SLOT_RULES_PRIVATE
+        assert all(len(either) == 1 for chain in shipped.values() for either in chain.rules)
 
 
-def test_the_loader_names_its_nft_and_its_rules():
+def test_runnerd_takes_either_rule_between_slots() -> None:
+    """The two bridge files hold the two rules that the check takes for the rule between slots, one each."""
+    shipped = SlotRules.shipped()
+    assert sorted(shipped) == ["bridge", "inet"]
+    either = shipped["bridge"]["forward"].rules[0]
+    assert [RulesFile(name).rules("forward") for name in RULES_FILES[1:]] == [[rule.text] for rule in either]
+
+
+def test_the_loader_names_its_nft_and_its_rules() -> None:
     """The loader stops at the first failure, and loads from /etc/runnerd with the nft that `run` checks with."""
     script = (LINUX / "runnerd-slot-rules").read_text(encoding="utf-8")
     assert script.startswith("#!/bin/bash\n")
@@ -262,57 +360,25 @@ def test_the_loader_names_its_nft_and_its_rules():
     assert re.findall(r"\$rules/([\w.-]+)", script) == RULES_FILES
 
 
-@pytest.fixture(name="load")
-def fixture_load(tmp_path):
-    """
-    The loader, run with an nft that loads nothing: it records the file it was given, and fails for the files named in
-    NFT_REFUSES.
-
-    :return: a function that runs the loader with nft refusing the files given, and returns the finished loader and
-        the files nft was asked to load, in order.
-    """
-    calls = tmp_path / "calls"
-    nft = tmp_path / "nft"
-    nft.write_text(
-        "#!/bin/bash\n"
-        f'echo "$*" >> "{calls}"\n'
-        '[ "$1" = -f ] || exit 64\n'
-        'for refused in $NFT_REFUSES; do [ "$(basename "$2")" = "$refused" ] && exit 1; done\n'
-        "exit 0\n",
-        encoding="utf-8",
-    )
-    nft.chmod(0o755)
-
-    def run(*refuses: str):
-        calls.write_text("", encoding="utf-8")
-        env = dict(os.environ, RUNNERD_NFT=str(nft), RUNNERD_RULES="/etc/runnerd", NFT_REFUSES=" ".join(refuses))
-        loader = subprocess.run(
-            ["bash", str(LINUX / "runnerd-slot-rules")], env=env, capture_output=True, text=True, check=False
-        )
-        return loader, calls.read_text(encoding="utf-8").splitlines()
-
-    return run
-
-
 @needs_bash
-def test_the_loader_loads_both_tables(load):
+def test_the_loader_loads_both_tables(loader: Loader) -> None:
     """The loader loads the inet table, then the rule between slots by the bridge's name, and no more."""
-    loader, calls = load()
-    assert loader.returncode == 0, loader.stderr
+    finished, calls = loader.run()
+    assert finished.returncode == 0, finished.stderr
     assert calls == ["-f /etc/runnerd/slots.nft", "-f /etc/runnerd/slots-bridge-name.nft"]
 
 
 @needs_bash
-def test_the_loader_falls_back_to_the_ports_names(load):
+def test_the_loader_falls_back_to_the_ports_names(loader: Loader) -> None:
     """Where the kernel refuses the rule by the bridge's name, the loader loads the one by the ports' names."""
-    loader, calls = load("slots-bridge-name.nft")
-    assert loader.returncode == 0, loader.stderr
+    finished, calls = loader.run("slots-bridge-name.nft")
+    assert finished.returncode == 0, finished.stderr
     assert calls == [
         "-f /etc/runnerd/slots.nft",
         "-f /etc/runnerd/slots-bridge-name.nft",
         "-f /etc/runnerd/slots-bridge-ports.nft",
     ]
-    assert "loading the rule by the ports' names" in loader.stderr
+    assert "loading the rule by the ports' names" in finished.stderr
 
 
 @needs_bash
@@ -326,124 +392,142 @@ def test_the_loader_falls_back_to_the_ports_names(load):
         ),
     ],
 )
-def test_the_loader_fails_without_a_table(load, refuses, loaded):
+def test_the_loader_fails_without_a_table(loader: Loader, refuses: List[str], loaded: List[str]) -> None:
     """
-    When the inet table doesn't load, or neither rule between slots does, the loader fails, so that its unit fails and
-    runnerd.service, which requires it, doesn't start. It doesn't go on past the inet table.
+    When the inet table doesn't load, or neither rule between slots does, the loader fails, so that its unit fails,
+    and neither multipassd nor runnerd.service, which require it, starts. It doesn't go on past the inet table.
     """
-    loader, calls = load(*refuses)
-    assert loader.returncode != 0
+    finished, calls = loader.run(*refuses)
+    assert finished.returncode != 0
     assert calls == [f"-f /etc/runnerd/{name}" for name in loaded]
 
 
-def test_the_rules_load_before_multipass_starts():
+def test_the_rules_load_before_multipass_starts() -> None:
     """
     The rules' unit is ordered before multipassd and wanted at boot; it is a oneshot that stays active once the loader
     has finished, so that multipassd starts only after the rules are loaded.
     """
-    rules_unit = unit(RULES_UNIT)
-    assert MULTIPASSD in words(rules_unit["Unit"], "Before")
-    assert MULTIPASSD not in words(rules_unit["Unit"], "After")
-    assert rules_unit["Service"]["Type"] == ["oneshot"]
-    assert rules_unit["Service"]["RemainAfterExit"] == ["yes"]
-    assert rules_unit["Service"]["ExecStart"] == ["/usr/local/sbin/runnerd-slot-rules"]
-    assert "ExecStop" not in rules_unit["Service"], "stopping the unit must not unload the rules"
-    assert words(rules_unit["Install"], "WantedBy") == ["multi-user.target"]
+    rules_unit = UnitFile(RULES_UNIT)
+    assert MULTIPASSD in rules_unit.words("Unit", "Before")
+    assert MULTIPASSD not in rules_unit.words("Unit", "After")
+    assert rules_unit.values("Service", "Type") == ["oneshot"]
+    assert rules_unit.values("Service", "RemainAfterExit") == ["yes"]
+    assert rules_unit.values("Service", "ExecStart") == ["/usr/local/sbin/runnerd-slot-rules"]
+    assert not rules_unit.values("Service", "ExecStop"), "stopping the unit must not unload the rules"
+    assert rules_unit.words("Install", "WantedBy") == ["multi-user.target"]
 
 
-def test_runnerd_starts_only_after_the_rules_and_multipass():
+def test_multipass_doesnt_start_without_the_rules() -> None:
+    """
+    Enabled, the rules' unit is required by multipassd: if the loader fails, multipassd doesn't start, and can't boot
+    again a slot that was running when the host went down. With the unit's Before=, that is a start after the rules.
+    """
+    rules_unit = UnitFile(RULES_UNIT)
+    assert rules_unit.words("Install", "RequiredBy") == [MULTIPASSD]
+    assert MULTIPASSD in rules_unit.words("Unit", "Before")
+
+
+def test_runnerd_starts_only_after_the_rules_and_multipass() -> None:
     """runnerd's unit requires the rules' unit and multipassd, and starts after both: if either fails, it doesn't."""
-    runnerd_unit = unit("runnerd.service")["Unit"]
+    runnerd_unit = UnitFile("runnerd.service")
     for other in (RULES_UNIT, MULTIPASSD):
-        assert other in words(runnerd_unit, "Requires")
-        assert other in words(runnerd_unit, "After")
+        assert other in runnerd_unit.words("Unit", "Requires")
+        assert other in runnerd_unit.words("Unit", "After")
 
 
-def test_a_stop_drains_runnerd():
+def test_a_stop_drains_runnerd() -> None:
     """
     systemctl stop sends SIGTERM to runnerd's main process alone (KillMode=mixed), which drains it, and no timeout
     ends the drain: nothing in the unit kills runnerd, or its sessions, while a job runs.
     """
-    service = unit("runnerd.service")["Service"]
-    assert service["KillMode"] == ["mixed"]
-    assert service.get("KillSignal", ["SIGTERM"]) == ["SIGTERM"]
-    assert service["TimeoutStopSec"] == ["infinity"]
+    runnerd_unit = UnitFile("runnerd.service")
+    assert runnerd_unit.values("Service", "KillMode") == ["mixed"]
+    assert runnerd_unit.values("Service", "KillSignal") in ([], ["SIGTERM"])
+    assert runnerd_unit.values("Service", "TimeoutStopSec") == ["infinity"]
     for kills in ("TimeoutSec", "TimeoutAbortSec", "RuntimeMaxSec", "WatchdogSec", "ExecStop", "FinalKillSignal"):
-        assert kills not in service, kills
+        assert not runnerd_unit.values("Service", kills), kills
 
 
-def test_runnerd_is_restarted_when_it_exits_1_not_when_it_drains():
+def test_runnerd_is_restarted_when_it_exits_1_not_when_it_drains() -> None:
     """Restart=on-failure starts runnerd again after exit 1; a drain's exit 0 is a success, and isn't restarted."""
-    service = unit("runnerd.service")["Service"]
-    assert service["Restart"] == ["on-failure"]
-    assert int(service["RestartSec"][0]) >= 10, "over systemd's start limit's interval, so the restarts never end"
+    runnerd_unit = UnitFile("runnerd.service")
+    assert runnerd_unit.values("Service", "Restart") == ["on-failure"]
+    seconds = int(runnerd_unit.values("Service", "RestartSec")[0])
+    assert seconds >= 10, "over systemd's start limit's interval, so the restarts never end"
     for changes_what_fails in ("SuccessExitStatus", "RestartPreventExitStatus", "RestartForceExitStatus"):
-        assert changes_what_fails not in service, changes_what_fails
+        assert not runnerd_unit.values("Service", changes_what_fails), changes_what_fails
 
 
-def test_runnerd_runs_as_root_and_logs_to_the_journal():
+def test_runnerd_runs_as_root_and_logs_to_the_journal() -> None:
     """runnerd's unit runs `run` with the host's config as root (no User=), without --log: its log is the journal's."""
-    sections = unit("runnerd.service")
-    service = sections["Service"]
-    assert service["ExecStart"] == ["/usr/bin/python3 /root/runnerd/runnerd.py run --config /etc/runnerd/runnerd.json"]
-    assert "User" not in service and "Group" not in service
-    assert "HOME=/root" in service["Environment"], "as build has it, in root's shell: the Multipass snap goes by it"
-    assert service.get("Type", ["simple"]) == ["simple"]
-    assert words(sections["Install"], "WantedBy") == ["multi-user.target"]
+    runnerd_unit = UnitFile("runnerd.service")
+    assert runnerd_unit.values("Service", "ExecStart") == [
+        "/usr/bin/python3 /root/runnerd/runnerd.py run --config /etc/runnerd/runnerd.json"
+    ]
+    assert not runnerd_unit.values("Service", "User") and not runnerd_unit.values("Service", "Group")
+    assert "HOME=/root" in runnerd_unit.values("Service", "Environment"), "as build has it, in root's shell"
+    assert runnerd_unit.values("Service", "Type") in ([], ["simple"])
+    assert runnerd_unit.words("Install", "WantedBy") == ["multi-user.target"]
 
 
-def test_the_readme_says_where_each_file_goes():
+def test_the_readme_says_where_each_file_goes() -> None:
     """
     The README's table of what goes where on a Linux host names every file in linux/, and the paths in it are the
     ones the loader, the units and the example config use; the setup's commands install each file from the clone.
     """
-    readme = (REPOSITORY / "README.md").read_text(encoding="utf-8")
-    setup, table = readme.split("## Setup: Linux\n", 1)[1].split("### What goes where on a Linux host\n", 1)
-    table = table.split("\n## ", 1)[0]
-    where = dict(re.findall(r"^\| `([^`]+)`[^|]*\| `([^`]+)`[^|]*\|", table, re.MULTILINE))
+    readme = Readme()
+    where = readme.where()
     assert sorted(name for name in where if name.startswith("linux/")) == sorted(
         f"linux/{path.name}" for path in LINUX.iterdir()
     )
     for name in RULES_FILES:
         assert where[f"linux/{name}"] == f"/etc/runnerd/{name}", "where the loader reads it"
-    assert unit(RULES_UNIT)["Service"]["ExecStart"] == [where["linux/runnerd-slot-rules"]]
+    assert UnitFile(RULES_UNIT).values("Service", "ExecStart") == [where["linux/runnerd-slot-rules"]]
     for name in (RULES_UNIT, "runnerd.service"):
         assert where[f"linux/{name}"] == f"/etc/systemd/system/{name}"
-    command = unit("runnerd.service")["Service"]["ExecStart"][0].split()
-    assert command[1] == "/root/runnerd/runnerd.py" and "| `/root/runnerd/` |" in table
+    command = UnitFile("runnerd.service").values("Service", "ExecStart")[0].split()
+    assert command[1] == "/root/runnerd/runnerd.py" and "| `/root/runnerd/` |" in readme.table
     assert command[command.index("--config") + 1] == where["ec2.json"]
     example = json.loads((REPOSITORY / "ec2.json").read_text(encoding="utf-8"))
-    assert f"| `{example['token_file']}`, while the config has `token_file` | 0600 |" in table
+    assert f"| `{example['token_file']}`, while the config has `token_file` | 0600 |" in readme.table
     assert example["cloud_init"] == "/root/runnerd/base.yaml"
     for name in where:
-        assert f" /root/runnerd/{name} " in setup, f"the setup installs {name} from the clone"
+        assert f" /root/runnerd/{name} " in readme.setup, f"the setup installs {name} from the clone"
     assert (
-        "/usr/bin/install -m 0755 /root/runnerd/linux/runnerd-slot-rules /usr/local/sbin/runnerd-slot-rules\n" in setup
+        "/usr/bin/install -m 0755 /root/runnerd/linux/runnerd-slot-rules /usr/local/sbin/runnerd-slot-rules\n"
+        in readme.setup
     )
-    assert "/usr/bin/snap refresh --hold multipass\n" in setup
 
 
-def nft_can_check() -> bool:
+def test_the_setup_takes_no_job_before_its_checks() -> None:
     """
-    :return: whether a real nft can check the rules files here: on Linux, as root, with nft installed.
+    In the README's setup the snap's refreshes are held, and runnerd's unit is enabled only after the rules' unit is
+    (which is what makes multipassd require the rules) and after a VM of the operator's own has shown that this
+    Multipass names its bridge and ports as the rules expect.
     """
-    # os.geteuid: not on Windows.
-    geteuid = getattr(os, "geteuid", None)
-    on_linux_as_root = sys.platform.startswith("linux") and geteuid is not None and geteuid() == 0
-    return on_linux_as_root and shutil.which(runnerd.NFT) is not None
+    setup = Readme().setup
+    steps = [
+        "/usr/bin/snap refresh --hold multipass\n",
+        "/usr/bin/systemctl enable --now runnerd-slot-rules.service\n",
+        "/usr/sbin/bridge link show | /usr/bin/grep -E '^[0-9]+: tap-[^ ]+ .* master mpqemubr'\n",
+        "/usr/bin/systemctl enable --now runnerd.service\n",
+    ]
+    assert [setup.count(step) for step in steps] == [1, 1, 1, 1]
+    assert sorted(steps, key=setup.index) == steps
 
 
-@pytest.mark.skipif(not nft_can_check(), reason="needs Linux, root and nft")
+@pytest.mark.skipif(not RealNft.can_check(), reason="needs Linux, root and nft")
 @pytest.mark.parametrize("name", RULES_FILES)
-def test_nft_accepts_the_rules(name):
+def test_nft_accepts_the_rules(name: str) -> None:
     """
     A real nft, and the kernel under it, accept each rules file (nft -c -f loads nothing). A kernel without the bridge
     family (WSL's, say) can't say anything of the bridge tables: skipped there.
     """
+    tested = RulesFile(name)
     checked = subprocess.run(
-        [runnerd.NFT, "-c", "-f", str(LINUX / name)], capture_output=True, text=True, timeout=60, check=False
+        [runnerd.NFT, "-c", "-f", str(tested.path)], capture_output=True, text=True, timeout=60, check=False
     )
-    if rules(name).family == "bridge" and re.search(
+    if tested.family == "bridge" and re.search(
         r":1-\d+: Error: Could not process rule: Operation not supported\ntable bridge runnerd_slots\n", checked.stderr
     ):
         pytest.skip("this kernel has no bridge family for nftables")
