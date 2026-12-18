@@ -50,7 +50,14 @@ if ! "$multipass" launch noble --name "$probe" --cpus 1 --memory 1G --disk 5G < 
     stop "multipass launch $probe failed (see above), so the names weren't checked"
 fi
 after=$(forwarding)
-mapfile -t added < <(comm -13 <(printf '%s\n' "$before") <(printf '%s\n' "$after") | sed '/^$/d')
+# The ports in after that aren't in before. No process substitution: it needs /dev/fd, which a chroot can lack.
+added=()
+while read -r line; do
+    case $'\n'"$before"$'\n' in
+        *$'\n'"$line"$'\n'*) ;;
+        *) [ -z "$line" ] || added+=("$line") ;;
+    esac
+done <<< "$after"
 if [ "${#added[@]}" -ne 1 ]; then
     found=none
     if [ "${#added[@]}" -gt 0 ]; then
