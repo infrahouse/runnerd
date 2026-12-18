@@ -465,16 +465,19 @@ root too.
 
 7. Check that this Multipass names its bridge, and a VM's port on it, as the firewall rules expect: a bridge named
    `mpqemubr...` and a port named `tap-...`. The snap you installed may be newer than the 1.17.2 the rules were tested
-   with, and under other names they would filter nothing. The check launches a VM of its own (`runnerd-names`), which
-   has run no job, finds the one bridge port that its launch added and that forwards, and deletes the VM. The slots'
-   ports don't count: Multipass keeps a stopped VM's port on the bridge, down.
+   with, and under other names they would filter nothing. The check launches a VM of its own, which has run no job,
+   with a new name each run (`runnerd-names-<8 hex digits>`). It finds the one bridge port that the launch added and
+   that forwards, and deletes the VM. The slots' ports don't count: Multipass keeps a stopped VM's port on the bridge,
+   down.
 
    ```bash
    /root/runnerd/linux/runnerd-check-names
    ```
 
-   It must end with `the names are those the slots' firewall rules expect`, and exit 0. If it fails, stop here and
-   don't start the service: it says what it found, and the rules don't apply to it.
+   It must say `the names are those the slots' firewall rules expect`, and exit 0. If it fails, stop here and don't
+   start the service: it says what it found. It deletes no VM but the one its launch made: if it says it left a VM (a
+   delete that failed, or a launch that didn't succeed), it names it. Look at that VM, and delete it
+   (`multipass delete --purge <its name>`) before you go on, so that no image is made with it.
 
 8. Start the service, now and at every boot, and follow its log until every slot has registered a runner and reports
    `Listening for Jobs`:
