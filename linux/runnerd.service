@@ -5,7 +5,8 @@
 Description=runnerd: ephemeral GitHub Actions runners in Multipass VMs
 Documentation=https://github.com/infrahouse/runnerd
 # Not without the slots' firewall rules, nor without Multipass: if either unit fails, this one doesn't start. Stopping
-# or restarting either one stops this one first, which drains it (see TimeoutStopSec).
+# or restarting either one stops this one first, which drains it (see TimeoutStopSec). Multipass requires the rules'
+# unit too (see runnerd-slot-rules.service).
 Requires=runnerd-slot-rules.service snap.multipass.multipassd.service
 After=runnerd-slot-rules.service snap.multipass.multipassd.service
 # runnerd retries GitHub every minute. With the network up first, its first try works.
