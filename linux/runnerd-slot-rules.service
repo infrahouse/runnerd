@@ -1,0 +1,17 @@
+# The host's firewall rules for runnerd's slots, loaded at boot before Multipass starts: multipassd boots again the
+# slots that were running when the host went down, before runnerd restores them, and no slot may run without the
+# rules. runnerd.service requires this unit, so a host whose rules didn't load serves no job.
+#
+# Install as /etc/systemd/system/runnerd-slot-rules.service (see the README, "Setup: Linux").
+[Unit]
+Description=Firewall rules for runnerd's slots
+Documentation=https://github.com/infrahouse/runnerd
+Before=snap.multipass.multipassd.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/runnerd-slot-rules
+
+[Install]
+WantedBy=multi-user.target

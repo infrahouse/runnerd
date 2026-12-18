@@ -1,0 +1,38 @@
+# The host's rules for runnerd's slots: what a slot sends through the host, and to the host itself.
+#
+# Multipass puts the slots on bridges of its own, behind the host's address. Multipass 1.17 names them mpqemubrzone1,
+# mpqemubrzone2 and mpqemubrzone3; the rules take every mpqemubr*. runnerd-slot-rules loads this file, then the rule
+# between slots (slots-bridge-name.nft or slots-bridge-ports.nft). `runnerd run` checks that they are loaded.
+#
+# The next two lines replace the table: with the table after them they are one transaction, so loading this file again
+# leaves these rules once, not twice, and no packet passes between the old table and the new.
+table inet runnerd_slots
+delete table inet runnerd_slots
+
+table inet runnerd_slots {
+    # Private IPv4: the host's network (on EC2, the VPC and its resolver), every other private network, carrier-grade
+    # NAT's range, and link-local, where the instance metadata service is (169.254.169.254).
+    set private {
+        type ipv4_addr
+        flags interval
+        elements = { 10.0.0.0/8, 100.64.0.0/10, 169.254.0.0/16, 172.16.0.0/12, 192.168.0.0/16 }
+    }
+
+    # What a slot sends through the host: to the internet, yes; to a private address, or over IPv6, no.
+    chain forward {
+        type filter hook forward priority -10; policy accept;
+        iifname "mpqemubr*" ip daddr @private drop
+        iifname "mpqemubr*" meta nfproto ipv6 drop
+    }
+
+    # What a slot sends to the host itself: DNS and DHCP, which Multipass answers on the bridge, and the answers to
+    # what the host began (runnerd reaches the slots from the host). Nothing else: not the host's SSH port, on any of
+    # its addresses, over IPv4 or IPv6.
+    chain input {
+        type filter hook input priority -10; policy accept;
+        iifname "mpqemubr*" ct state established,related accept
+        iifname "mpqemubr*" udp dport { 53, 67 } accept
+        iifname "mpqemubr*" tcp dport 53 accept
+        iifname "mpqemubr*" drop
+    }
+}
