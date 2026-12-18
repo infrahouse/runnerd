@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""runnerd: ephemeral GitHub Actions runners in Multipass VMs on a workstation.
+"""runnerd: ephemeral GitHub Actions runners in Multipass VMs, on a workstation or a Linux host.
 
 Each slot is an Ubuntu 24.04 VM built once from base.yaml and snapshotted, stopped, as "clean". For every job, runnerd
 restores the slot to that snapshot, boots it, asks GitHub for a just-in-time (JIT) registration, and starts the runner
@@ -167,6 +167,14 @@ RECOVER_POLL_SECONDS = 10
 # Multipass.recover_if_not_answering).
 STARTUP_CHECK_SECONDS = 60
 POWERSHELL = r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe"
+# Linux: nft, which lists the kernel's ruleset for SlotRules, and the seconds it gets.
+NFT = "/usr/sbin/nft"
+NFT_SECONDS = 30
+# Linux: the host's firewall rules for the slots (linux/*.nft): the name of their table, in each family, and by family
+# and chain, how many of the chain's rules drop. Each chain is on the hook it is named after. run starts no slot unless
+# they are loaded (see SlotRules).
+SLOT_RULES_TABLE = "runnerd_slots"
+SLOT_RULES_DROPS = {"inet": {"forward": 2, "input": 1}, "bridge": {"forward": 1}}
 
 LOG = logging.getLogger("runnerd")
 
@@ -187,6 +195,13 @@ class MultipassTimeout(MultipassError):
 
 class GitHubError(Exception):
     """A GitHub API call failed, or the token couldn't be read. The slot retries."""
+
+
+class SlotRulesError(Exception):
+    """
+    Linux: the host's firewall rules for the slots aren't all loaded, or nft couldn't say whether they are. run starts
+    no slot, and runnerd exits 1.
+    """
 
 
 def megabytes(size: str) -> int:
@@ -212,7 +227,7 @@ def parse_dynamic_memory(raw: dict) -> dict:
 
 
 class Config:  # pylint: disable=too-many-instance-attributes
-    """The host's settings, from a JSON file (see mac.json and windows.json): one attribute per setting."""
+    """The host's settings, from a JSON file (see mac.json, windows.json and ec2.json): one attribute per setting."""
 
     def __init__(self, path: str):
         with open(path, encoding="utf-8") as config_file:
@@ -970,6 +985,110 @@ class Multipass:
         if budget is None:
             return default
         return max(LAUNCH_STEP_SECONDS, int(started + budget - time.monotonic()))
+
+
+class SlotRules:  # pylint: disable=too-few-public-methods
+    """
+    Linux: the host's firewall rules for the slots, two nftables tables (linux/slots.nft, and slots-bridge-name.nft or
+    slots-bridge-ports.nft) that keep a slot off the host, the host's network and the other slots.
+    runnerd-slot-rules.service loads them at boot, before Multipass starts. runnerd doesn't load them: it checks that
+    they are loaded, before any slot starts (see run()).
+
+    Loaded means: both tables; in them, each chain of SLOT_RULES_DROPS, on the hook it is named after; and in each
+    chain, at least as many rules that drop as it ships with. So a table whose chains were flushed, or a chain that
+    is no longer on its hook, isn't taken for the rules. What a rule matches isn't compared: nft prints that
+    differently from one version to the next.
+
+    The check reads the kernel's ruleset as nft lists it in JSON (nft --json list ruleset). That takes root, and an
+    nft built with JSON, as Ubuntu's is.
+    """
+
+    def __init__(self, nft: str = NFT):
+        """
+        :param nft: nft's full path.
+        """
+        self.nft = nft
+
+    def check(self) -> None:
+        """
+        Checks that the slots' rules are loaded.
+
+        :raises SlotRulesError: when a table, a chain or a rule that drops is missing, naming each; or when nft can't
+            run, fails, takes over NFT_SECONDS, or prints anything but a ruleset in JSON.
+        """
+        missing = self._missing(self._ruleset())
+        if missing:
+            raise SlotRulesError(f"the slots' firewall rules aren't all loaded: {'; '.join(missing)}")
+
+    def _ruleset(self) -> List[dict]:
+        """
+        :return: the objects of the kernel's ruleset (tables, chains, rules, ...), as nft lists them in JSON.
+        :raises SlotRulesError: when nft can't say.
+        """
+        argv = [self.nft, "--json", "list", "ruleset"]
+        command = "nft --json list ruleset"
+        failure = "can't check the slots' firewall rules"
+        LOG.debug("%s", " ".join(argv))
+        try:
+            result = subprocess.run(
+                argv,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                errors="replace",
+                timeout=NFT_SECONDS,
+                check=False,
+            )
+        except subprocess.TimeoutExpired as error:
+            raise SlotRulesError(f"{failure}: {command} took over {NFT_SECONDS} s") from error
+        except OSError as error:
+            raise SlotRulesError(f"{failure}: could not run {self.nft}: {error}") from error
+        if result.returncode != 0:
+            raise SlotRulesError(f"{failure}: {command} exited {result.returncode}: {result.stderr.strip()}")
+        try:
+            objects = json.loads(result.stdout)["nftables"]
+        except (ValueError, KeyError, TypeError) as error:
+            raise SlotRulesError(f"{failure}: {command} printed something unexpected: {error!r}") from error
+        if not isinstance(objects, list) or not all(isinstance(item, dict) for item in objects):
+            raise SlotRulesError(f"{failure}: {command} printed something unexpected: {result.stdout.strip()[:200]!r}")
+        return objects
+
+    @staticmethod
+    def _missing(ruleset: List[dict]) -> List[str]:
+        """
+        :param ruleset: the ruleset's objects, as nft lists them in JSON: each a dict with one key, its kind.
+        :return: what is missing of the slots' rules, a phrase each; none when they are loaded.
+        """
+        tables: Set[Tuple[str, str]] = set()
+        hooks: Dict[Tuple[str, str, str], str] = {}
+        drops: Dict[Tuple[str, str, str], int] = {}
+        for item in ruleset:
+            table, chain, rule = (item.get(kind) for kind in ("table", "chain", "rule"))
+            # As strings: whatever nft printed, a key can be looked up, and only the rules' own names match.
+            if isinstance(table, dict):
+                tables.add((str(table.get("family")), str(table.get("name"))))
+            elif isinstance(chain, dict):
+                key = (str(chain.get("family")), str(chain.get("table")), str(chain.get("name")))
+                hooks[key] = str(chain.get("hook"))
+            elif isinstance(rule, dict) and isinstance(rule.get("expr"), list):
+                if any(isinstance(statement, dict) and "drop" in statement for statement in rule["expr"]):
+                    key = (str(rule.get("family")), str(rule.get("table")), str(rule.get("chain")))
+                    drops[key] = drops.get(key, 0) + 1
+        missing = []
+        for family, chains in SLOT_RULES_DROPS.items():
+            where = f"table {family} {SLOT_RULES_TABLE}"
+            if (family, SLOT_RULES_TABLE) not in tables:
+                missing.append(f"no {where}")
+                continue
+            for name, shipped in chains.items():
+                key = (family, SLOT_RULES_TABLE, name)
+                if key not in hooks:
+                    missing.append(f"no chain {name} in {where}")
+                elif hooks[key] != name:
+                    missing.append(f"chain {name} in {where} isn't on the {name} hook")
+                elif drops.get(key, 0) < shipped:
+                    missing.append(f"chain {name} in {where} has {drops.get(key, 0)} of its {shipped} rules that drop")
+        return missing
 
 
 def on_ac_power() -> bool:
@@ -1752,8 +1871,8 @@ class Pool:
         Nothing here waits on GitHub, pmset or a slot: they run in threads of their own (watch_power(), release_idle()),
         and a signal ends the wait between two checks. A second signal returns at once.
 
-        :return: 0, or 1 when a slot stopped on an error it can't retry: launchd or the scheduled task then starts
-            runnerd again.
+        :return: 0, or 1 when a slot stopped on an error it can't retry: launchd, the scheduled task or systemd then
+            starts runnerd again.
         """
         for slot in self.slots:
             slot.start()
@@ -1786,10 +1905,15 @@ class Pool:
 
 def run(config: Config, multipass: Multipass) -> int:
     """
-    Keeps every slot serving jobs until stopped (see Pool).
+    Keeps every slot serving jobs until stopped (see Pool). On Linux, not without the slots' firewall rules (see
+    SlotRules).
 
     :return: Pool.serve()'s exit code.
+    :raises SlotRulesError: on Linux, when the slots' firewall rules aren't all loaded, or nft can't say. Nothing has
+        started by then: no slot, no multipass command, no call to GitHub.
     """
+    if sys.platform.startswith("linux"):
+        SlotRules().check()
     github = GitHub(config)
     if sys.platform == "win32":
         multipass.recover_slots = config.slot_names()
@@ -1910,7 +2034,13 @@ def main() -> int:
     if args.command == "build":
         return build(config, multipass, args.force)
     if args.command == "run":
-        return run(config, multipass)
+        try:
+            return run(config, multipass)
+        except SlotRulesError as error:
+            LOG.error(
+                "starting no slot: %s (runnerd-slot-rules.service loads the rules: see the README, Setup: Linux)", error
+            )
+            return 1
     if args.command == "status":
         return status(config, multipass)
     return destroy(config, multipass)
