@@ -617,7 +617,7 @@ def test_the_readme_says_where_each_file_goes() -> None:
     example = json.loads((REPOSITORY / "ec2.json").read_text(encoding="utf-8"))
     assert example["token_command"][0] == "/usr/local/bin/ih-github"
     assert (
-        "| | `/usr/local/bin/ih-github`, from the `infrahouse-toolkit` package, 2.75.0 or later | 0755 |"
+        "| | `/usr/local/bin/ih-github`, a link the `infrahouse-toolkit` package (2.75.0 or later) installs | |"
         in readme.table
     )
     assert "| | `/etc/runnerd/github-token`, while the config has `token_file` | 0600 |" in readme.table

@@ -696,7 +696,7 @@ config and the token: `build` needs a config, but never reads the token or runs 
 | `linux/runnerd-slot-rules.service` | `/etc/systemd/system/runnerd-slot-rules.service` | 0644, enabled |
 | `linux/runnerd.service` | `/etc/systemd/system/runnerd.service` | 0644, enabled |
 | `ec2.json`, as the example | `/etc/runnerd/runnerd.json` | 0644 |
-| | `/usr/local/bin/ih-github`, from the `infrahouse-toolkit` package, 2.75.0 or later | 0755 |
+| | `/usr/local/bin/ih-github`, a link the `infrahouse-toolkit` package (2.75.0 or later) installs | |
 | | `/etc/apt/keyrings/infrahouse-release.gpg`, the release repository's key, checked by its fingerprint | 0644 |
 | | `/etc/apt/sources.list.d/infrahouse-release.sources`, which names that key in `Signed-By` | 0644 |
 | | `/etc/runnerd/github-token`, while the config has `token_file` | 0600 |
