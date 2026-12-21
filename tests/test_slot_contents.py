@@ -9,8 +9,9 @@ import json
 import logging
 import math
 import pathlib
+import subprocess
 import threading
-from typing import Callable, List, Tuple
+from typing import Callable, Dict, List, Optional, Tuple
 
 import pytest
 from conftest import FakeMultipassCLI
@@ -433,73 +434,162 @@ def test_mac_and_windows_give_the_contents_a_launchs_time(
     assert [cli.options[number]["timeout"] for number in SlotCalls.script_runs(cli)] == [LAUNCH_TIMEOUT_SECONDS]
 
 
-def test_a_hung_slot_is_launched_again_before_any_slot_installs_its_contents(
-    slots: FakeSlots, cli: FakeMultipassCLI, config_path: Callable[..., str], caplog: pytest.LogCaptureFixture
-) -> None:
+class ThreadClocks:
     """
-    The slot whose launch hung is launched again once the other slots have launched, and before any of them installs
-    the contents: no other slot is launching or installing while it does. Then every launched slot installs them,
-    stops, and is snapshotted.
+    The build's time, as its threads spend it at once: a clock for each thread. A thread starts with the clock of the
+    thread that started it, and its clock moves on as its own commands take time; joining a thread moves the joining
+    thread's clock on to the joined one's, if that is later. runnerd's time.monotonic reads the calling thread's clock,
+    so a build's main thread, once it has joined the slots' threads, is at the time build returns. A design that made a
+    slot wait for others would show here as that wait.
     """
-    slots.plan("mac-2", "hang")
-    with caplog.at_level(logging.INFO, logger="runnerd"):
-        assert slots.build(config_path(**CONTENTS)) == 0
-    launches = [number for number, call in enumerate(cli.calls) if call[0] == "launch"]
-    assert len(launches) == 3
-    assert cli.calls[launches[2]][cli.calls[launches[2]].index("--name") + 1] == "mac-2"
-    assert launches[2] < min(SlotCalls.script_runs(cli))
-    assert len(SlotCalls.script_runs(cli)) == 2
-    assert "launching mac-2 again, now that the other slots have launched" in caplog.text
+
+    def __init__(self, cli: FakeMultipassCLI, monkeypatch: pytest.MonkeyPatch) -> None:
+        """
+        :param cli: the fake multipass, whose commands' time this hands to the thread that runs each.
+        :param monkeypatch: to stand in for runnerd's subprocess.run, time.monotonic and threading.Thread.
+        """
+        self.cli = cli
+        self.cli_run = cli.run
+        self.clocks: Dict[int, float] = {}
+        self.lock = threading.RLock()
+        clocks = self
+
+        class Clocked(threading.Thread):
+            """A thread whose clock starts with its starter's, and which a join hands on."""
+
+            started_at = 0.0
+            ended_at = 0.0
+
+            def start(self) -> None:
+                """Starts the thread at its starter's time."""
+                self.started_at = clocks.now()
+                super().start()
+
+            def run(self) -> None:
+                """Runs the thread on its own clock, and keeps the time it ended at."""
+                clocks.set(self.started_at)
+                try:
+                    super().run()
+                finally:
+                    self.ended_at = clocks.now()
+
+            def join(self, timeout: Optional[float] = None) -> None:
+                """
+                Joins the thread, and moves the joining thread's clock on to the time it ended at.
+
+                :param timeout: as threading.Thread.join's.
+                """
+                super().join(timeout)
+                clocks.set(max(clocks.now(), self.ended_at))
+
+        monkeypatch.setattr(runnerd.threading, "Thread", Clocked)
+        monkeypatch.setattr(runnerd.subprocess, "run", self.run)
+        monkeypatch.setattr(runnerd.time, "monotonic", self.now)
+
+    def now(self) -> float:
+        """
+        :return: the calling thread's clock.
+        """
+        return self.clocks.get(threading.get_ident(), 0.0)
+
+    def run(self, argv: List[str], **kwargs: object) -> subprocess.CompletedProcess:
+        """
+        The fake multipass's subprocess.run, whose time goes on the calling thread's clock.
+
+        :param argv: the command.
+        :param kwargs: subprocess.run's options.
+        :return: what the fake returns.
+        """
+        with self.lock:
+            before = self.cli.clock
+            try:
+                return self.cli_run(argv, **kwargs)
+            finally:
+                self.set(self.now() + self.cli.clock - before)
+
+    def set(self, clock: float) -> None:
+        """
+        :param clock: the calling thread's time from now on.
+        """
+        self.clocks[threading.get_ident()] = clock
+
+
+@pytest.fixture(name="clocks")
+def fixture_clocks(slots: FakeSlots, monkeypatch: pytest.MonkeyPatch) -> ThreadClocks:
+    """
+    :return: clocks for the build's threads, behind the slots fixture's fake multipass.
+    """
+    return ThreadClocks(slots.cli, monkeypatch)
 
 
 class ClockAt(logging.Handler):
-    """Records the fake clock when runnerd logs a message that holds a given text."""
+    """Records the logging thread's clock when runnerd logs a message that holds a given text."""
 
-    def __init__(self, cli: FakeMultipassCLI, text: str) -> None:
+    def __init__(self, clocks: ThreadClocks, text: str) -> None:
+        """
+        :param clocks: the build's clocks.
+        :param text: what the message holds.
+        """
         super().__init__()
-        self.cli = cli
+        self.clocks = clocks
         self.text = text
         self.seen: List[float] = []
 
     def emit(self, record: logging.LogRecord) -> None:
+        """
+        :param record: a record runnerd logged.
+        """
         if self.text in record.getMessage():
-            self.seen.append(self.cli.clock)
+            self.seen.append(self.clocks.now())
 
 
-def test_the_bounds_hold_with_contents_that_take_all_their_time(
-    slots: FakeSlots, cli: FakeMultipassCLI, config_path: Callable[..., str], caplog: pytest.LogCaptureFixture
-) -> None:
+class Slowest:  # pylint: disable=too-few-public-methods
     """
-    The build's worst case, as Build's docstring and the README add it up, with --force over two slots that exist.
-    mac-1: the list before its launch takes all but a second of its time, and so does its delete; both launches hang;
-    every command that looks into it doesn't answer; each delete after a hang takes all but a second. mac-2: its
-    contents, its stop and its snapshot each take all but a second of theirs. A slot that hangs twice is still logged as
-    not built within 1260 s, whatever the contents take, and build returns within 2250 s.
-
-    The fake clock adds up every command's time, where the slots' first commands in fact run at once: so only mac-1's
-    list and delete before the first launch take time.
+    How long each command of a build takes when every wait takes all its time, or all but a second where the command
+    must succeed: for FakeSlots.seconds.
     """
-    lists: List[List[str]] = []
 
-    def seconds(argv: List[str]) -> float:
+    def __init__(self, hung: str) -> None:
+        """
+        :param hung: the slot whose launches hang (FakeSlots.plan says how often); the commands that look into it then
+            don't answer.
+        """
+        self.hung = hung
+
+    def seconds(self, argv: List[str]) -> float:
+        """
+        :param argv: a command.
+        :return: its time: none for a command that does nothing slow, such as a transfer.
+        """
         args = argv[1:]
-        if argv[0] in (PS, JOURNALCTL) or args in (["list"], ["info", "mac-1"]) or args[-1:] == ["--long"]:
+        if argv[0] in (PS, JOURNALCTL) or args in (["list"], ["info", self.hung]) or args[-1:] == ["--long"]:
             return math.inf
-        if args == ["list", "--format", "json"]:
-            lists.append(args)
-            return BUILD_LIST_SECONDS - 1 if len(lists) == 1 else 0.0
-        if args == ["delete", "--purge", "mac-1"]:
-            return PURGE_SECONDS - 1
+        times = {
+            "list": BUILD_LIST_SECONDS - 1,
+            "delete": PURGE_SECONDS - 1,
+            "launch": LAUNCH_BUDGET_SECONDS - 1,
+            "stop": BUILD_STOP_SECONDS - 1,
+            "snapshot": BUILD_SNAPSHOT_SECONDS - 1,
+        }
         if args[-2:] == [CONTENTS_SCRIPT_PATH, CONTENTS_PATH]:
             return CONTENTS_SECONDS - 1
-        if args == ["stop", "mac-2"]:
-            return BUILD_STOP_SECONDS - 1
-        return BUILD_SNAPSHOT_SECONDS - 1 if args == ["snapshot", "mac-2", "--name", "clean"] else 0.0
+        return float(times.get(args[0], 0))
 
-    cli.instances.update({"mac-1": "Stopped", "mac-2": "Stopped"})
-    slots.seconds = seconds
+
+def test_a_slot_that_hangs_twice_ends_the_build_within_its_bound_beside_a_slow_slot(
+    slots: FakeSlots, clocks: ThreadClocks, config_path: Callable[..., str], caplog: pytest.LogCaptureFixture
+) -> None:
+    """
+    build's worst case when a slot hangs twice, with --force over two slots that exist and every wait taking all of its
+    time. mac-1: its list and delete, both launches hang, every command that looks into it doesn't answer, each delete
+    after a hang. mac-2, beside it: its list, delete, launch, contents, stop and snapshot each take all but a second.
+    mac-1 is named within 1380 s, and build returns 1 within 1590 s, whatever mac-2's contents take: well before 30
+    minutes.
+    """
+    slots.cli.instances.update({"mac-1": "Stopped", "mac-2": "Stopped"})
+    slots.seconds = Slowest("mac-1").seconds
     slots.plan("mac-1", "hang", "hang")
-    hung_again = ClockAt(cli, "the launch hung again")
+    hung_again = ClockAt(clocks, "the launch hung again")
     logging.getLogger("runnerd").addHandler(hung_again)
     try:
         with caplog.at_level(logging.INFO, logger="runnerd"):
@@ -507,39 +597,71 @@ def test_the_bounds_hold_with_contents_that_take_all_their_time(
     finally:
         logging.getLogger("runnerd").removeHandler(hung_again)
     before = BUILD_LIST_SECONDS - 1 + PURGE_SECONDS - 1
-    first = LAUNCH_BUDGET_SECONDS + 5 * DIAGNOSE_SECONDS + PURGE_SECONDS - 1
-    second = RETRY_BUDGET_SECONDS
-    after_second = 5 * DIAGNOSE_SECONDS + PURGE_SECONDS - 1
-    finish = CONTENTS_SECONDS - 1 + BUILD_STOP_SECONDS - 1 + BUILD_SNAPSHOT_SECONDS - 1
-    assert hung_again.seen == [before + first + second]
-    assert hung_again.seen[0] <= 1260
-    assert cli.clock == before + first + second + after_second + finish
-    assert cli.clock <= 2250
+    after_hang = 5 * DIAGNOSE_SECONDS + PURGE_SECONDS - 1
+    hung_twice = before + LAUNCH_BUDGET_SECONDS + after_hang + RETRY_BUDGET_SECONDS
+    sibling = before + LAUNCH_BUDGET_SECONDS - 1 + CONTENTS_SECONDS - 1 + BUILD_STOP_SECONDS - 1
+    sibling += BUILD_SNAPSHOT_SECONDS - 1
+    assert hung_again.seen == [hung_twice] and hung_twice <= 1380
+    assert clocks.now() == max(hung_twice + after_hang, sibling) <= 1590 < 30 * 60
     assert "failed: mac-1" in caplog.text
     assert "[mac-2] built" in caplog.text
 
 
+def test_a_slot_whose_second_launch_works_is_the_slowest_build(
+    slots: FakeSlots, clocks: ThreadClocks, config_path: Callable[..., str]
+) -> None:
+    """
+    The longest build: a slot whose first launch hangs and whose second launch, contents, stop and snapshot then each
+    take all but a second of their time, after a list and a delete (--force) that do. It is built within 2160 s.
+    """
+    slots.cli.instances["mac-1"] = "Stopped"
+    slots.seconds = Slowest("mac-1").seconds
+    slots.plan("mac-1", "hang")
+    assert slots.build(config_path(slots=1, **CONTENTS), force=True) == 0
+    before = BUILD_LIST_SECONDS - 1 + PURGE_SECONDS - 1
+    after_hang = 5 * DIAGNOSE_SECONDS + PURGE_SECONDS - 1
+    finish = CONTENTS_SECONDS - 1 + BUILD_STOP_SECONDS - 1 + BUILD_SNAPSHOT_SECONDS - 1
+    assert clocks.now() == before + LAUNCH_BUDGET_SECONDS + after_hang + RETRY_BUDGET_SECONDS - 1 + finish <= 2160
+
+
+def test_slots_build_at_once(slots: FakeSlots, clocks: ThreadClocks, config_path: Callable[..., str]) -> None:
+    """
+    Three slots whose every step takes all but a second of its time build at once: build returns within 1440 s, the
+    time of one, not of the three.
+    """
+    slots.cli.instances.update({"mac-1": "Stopped", "mac-2": "Stopped", "mac-3": "Stopped"})
+    slots.seconds = Slowest("").seconds
+    assert slots.build(config_path(slots=3, **CONTENTS), force=True) == 0
+    one = BUILD_LIST_SECONDS + PURGE_SECONDS + LAUNCH_BUDGET_SECONDS + CONTENTS_SECONDS + BUILD_STOP_SECONDS
+    one += BUILD_SNAPSHOT_SECONDS - 6
+    assert clocks.now() == one <= 1440
+
+
 def test_the_bounds_in_the_docstring_add_up() -> None:
     """
-    The constants add up to the bounds Build's docstring and the README state: a second round within 870 s, a slot that
-    hangs twice named within 1260 s, the launches over within 1470 s, and build within 2250 s, or 1440 s with no hang.
+    The constants add up to the bounds Build's docstring and the README state: a slot built within 1440 s, a slot that
+    hangs twice named within 1380 s and done within 1590 s, and a slot whose second launch works built within 2160 s.
     """
     before = BUILD_LIST_SECONDS + PURGE_SECONDS
     launch = LAUNCH_BUDGET_SECONDS + 2 * LAUNCH_STEP_SECONDS
     again = RETRY_BUDGET_SECONDS + 2 * LAUNCH_STEP_SECONDS
     after_hang = 5 * DIAGNOSE_SECONDS + PURGE_SECONDS + DIAGNOSE_SECONDS
     finish = CONTENTS_SECONDS + BUILD_STOP_SECONDS + BUILD_SNAPSHOT_SECONDS
-    assert (before, launch, again, after_hang, finish) == (150, 510, 390, 210, 780)
-    assert before + launch + after_hang == 870
-    assert 870 + again == 1260 < 25 * 60
-    assert 1260 + after_hang == 1470
-    assert 1470 + finish == 2250
+    assert (before, launch, again, after_hang, finish) == (150, 510, 510, 210, 780)
     assert before + launch + finish == 1440
+    assert before + launch + after_hang + again == 1380
+    assert 1380 + after_hang == 1590 < 27 * 60
+    assert 1380 + finish == 2160
     docstring = " ".join(Build.__doc__.split())
-    for bound in ("870 s", "1260 s", "1470 s", "2250 s", "1440 s"):
+    for bound in ("1440 s", "1380 s", "1590 s", "2160 s"):
         assert bound in docstring
     readme = " ".join((pathlib.Path(__file__).parent.parent / "README.md").read_text(encoding="utf-8").split())
-    for bound in ("within 1260 s (21 minutes)", "within 2250 s (under 38 minutes)", "within 1440 s (24 minutes)"):
+    for bound in (
+        "within 1380 s (23 minutes)",
+        "within 1590 s (under 27 minutes)",
+        "within 2160 s (36 minutes)",
+        "within 1440 s (24 minutes)",
+    ):
         assert bound in readme
     assert f"`CONTENTS_SECONDS`, {CONTENTS_SECONDS} s" in readme
 
