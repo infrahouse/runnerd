@@ -112,8 +112,9 @@ esac
 # A pool's slot contents (see SlotContents): the forms their values take. Config checks each value when it loads, and
 # SLOT_CONTENTS_SCRIPT again in the slot, with copies of these patterns that the tests hold the same. None of them lets
 # in whitespace, a quote, ;, $, a backtick, a parenthesis or a leading -: a value can't be read as more than itself.
-# A Debian package's name, as Debian's policy has it (5.6.1).
-CONTENTS_PACKAGE = re.compile(r"[a-z0-9][a-z0-9+.-]+")
+# A Debian package's name, as Debian's policy has it (5.6.1), and not ending in -, which apt-get install reads as a
+# package to remove. The slot's script also checks that apt knows a package of that exact name before it installs any.
+CONTENTS_PACKAGE = re.compile(r"[a-z0-9][a-z0-9+.-]*[a-z0-9+.]")
 # An image docker pull takes: [registry[:port]/]path[:tag][@sha256:digest], as Docker's reference grammar has it.
 CONTENTS_IMAGE = re.compile(
     r"(?:[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?)*(?::[0-9]+)?/)?"
@@ -165,7 +166,7 @@ from typing import Dict, List, Optional
 KEYRINGS = "/etc/apt/keyrings"
 SOURCES = "/etc/apt/sources.list.d"
 # The forms runnerd checks when the config loads (CONTENTS_* in runnerd.py): the tests hold the two the same.
-PACKAGE = re.compile(r"[a-z0-9][a-z0-9+.-]+")
+PACKAGE = re.compile(r"[a-z0-9][a-z0-9+.-]*[a-z0-9+.]")
 IMAGE = re.compile(
     r"(?:[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?)*(?::[0-9]+)?/)?"
     r"[a-z0-9]+(?:(?:[._]|__|-+)[a-z0-9]+)*(?:/[a-z0-9]+(?:(?:[._]|__|-+)[a-z0-9]+)*)*"
@@ -181,10 +182,49 @@ REPOSITORY_KEYS = {"name", "url", "suite", "components", "key_url", "key_fingerp
 APT_LOCK = "DPkg::Lock::Timeout=300"
 # How many lines of a failed program's output its error carries: apt's errors (E:, Err:) if it says any.
 CAUSE_LINES = 3
+# How much of a URL, of a list of packages, or of a line of a program's output an error carries.
+CONTEXT_CHARACTERS = 200
 
 
 class ContentsError(Exception):
-    """What failed, in one line."""
+    """What failed, in one line: the item and its cause first, then where it came from."""
+
+
+class Deb822:
+    """
+    One apt source in deb822 form, written field by field. A field's name is a word, and each of its values one token
+    of printable characters: this checks both itself, whatever checked the values before, so that no value can end its
+    field, add a field, or start another source.
+    """
+
+    FIELD = re.compile(r"[A-Z][A-Za-z-]*")
+    TOKEN = re.compile(r"[!-~]+")
+
+    def __init__(self) -> None:
+        self.lines: List[str] = []
+
+    def field(self, name: str, *values: object) -> "Deb822":
+        """
+        :param name: the field, such as URIs.
+        :param values: its values, one token each; written apart by a space.
+        :return: the source, to add the next field to.
+        :raises ContentsError: when the name isn't a word, a value isn't one token, or there is no value.
+        """
+        if not isinstance(name, str) or not self.FIELD.fullmatch(name):
+            raise ContentsError(f"a source's field name {name!r} isn't a word")
+        if not values:
+            raise ContentsError(f"a source's {name} has no value")
+        for value in values:
+            if not isinstance(value, str) or not self.TOKEN.fullmatch(value):
+                raise ContentsError(f"a source's {name} holds {value!r}, not one token of printable characters")
+        self.lines.append(f"{name}: {' '.join(values)}\n")
+        return self
+
+    def text(self) -> str:
+        """
+        :return: the source, a line per field.
+        """
+        return "".join(self.lines)
 
 
 class Contents:
@@ -224,7 +264,8 @@ class Contents:
 
     def install(self) -> None:
         """
-        Adds the repositories, updates apt's lists and installs the packages, then pulls the images, in that order.
+        Adds the repositories, updates apt's lists, checks that apt knows each package by its exact name and installs
+        them, then pulls the images, in that order.
 
         :raises ContentsError: at the first step that fails, saying what failed.
         """
@@ -233,15 +274,13 @@ class Contents:
         if self.repositories or self.packages:
             self._update()
         if self.packages:
-            result = self._run(["apt-get", "-o", APT_LOCK, "install", "-y", "--", *self.packages])
-            if result.returncode != 0:
-                what = f"apt-get install failed for the packages {', '.join(self.packages)}"
-                raise ContentsError(self._failure(what, result))
+            self._check_names()
+            packages = f" (packages: {self._bounded(', '.join(self.packages))})"
+            argv = ["apt-get", "-o", APT_LOCK, "install", "-y", "--", *self.packages]
+            self._run(argv, "apt-get install failed", packages)
             print(f"installed {len(self.packages)} packages: {', '.join(self.packages)}")
         for image in self.images:
-            result = self._run(["docker", "pull", "--quiet", "--", image])
-            if result.returncode != 0:
-                raise ContentsError(self._failure(f"image {image} didn't pull", result))
+            self._run(["docker", "pull", "--quiet", "--", image], f"image {image} didn't pull")
             print(f"pulled {image}")
 
     def _add(self, repository: Dict[str, object]) -> None:
@@ -250,55 +289,64 @@ class Contents:
         the repository's source, which names that keyring in Signed-By.
 
         :param repository: the repository, checked.
-        :raises ContentsError: when the key doesn't download, gpg can't read it, or it isn't the one key the config's
-            fingerprint names.
+        :raises ContentsError: when the key doesn't download, gpg can't read it, it isn't the one key the config's
+            fingerprint names, or the source can't be written as one.
         """
-        name, key_url, fingerprint = repository["name"], repository["key_url"], repository["key_fingerprint"]
+        name, key_url, fingerprint = repository["name"], str(repository["key_url"]), repository["key_fingerprint"]
+        origin = f" (from {self._bounded(key_url)})"
         with tempfile.TemporaryDirectory() as scratch:
             key, home = os.path.join(scratch, "key"), os.path.join(scratch, "gnupg")
             os.mkdir(home, 0o700)
             curl = ["curl", "--fail", "--silent", "--show-error", "--location", "--retry", "3"]
-            result = self._run([*curl, "--proto", "=https", "--proto-redir", "=https", "--output", key, key_url])
-            if result.returncode != 0:
-                raise ContentsError(self._failure(f"repository {name}: its key didn't download from {key_url}", result))
+            argv = [*curl, "--proto", "=https", "--proto-redir", "=https", "--output", key, key_url]
+            self._run(argv, f"repository {name}: its key didn't download", origin)
             gpg = ["gpg", "--batch", "--no-tty", "--homedir", home]
-            result = self._run([*gpg, "--with-colons", "--show-keys", key])
-            if result.returncode != 0:
-                raise ContentsError(self._failure(f"repository {name}: gpg can't read its key from {key_url}", result))
-            found = self._primaries(result.stdout)
+            what = f"repository {name}: gpg can't read its key"
+            listing = self._run([*gpg, "--with-colons", "--show-keys", key], what)
+            found = self._primaries(listing)
             if found != [fingerprint]:
+                shown = ", ".join(found[:3]) + (f" and {len(found) - 3} more" if len(found) > 3 else "")
                 raise ContentsError(
-                    f"repository {name}: its key from {key_url} has fingerprint {', '.join(found) or 'none'}, not "
-                    f"{fingerprint} as the config says"
+                    f"repository {name}: its key has fingerprint {shown or 'none'}, not {fingerprint} as the config "
+                    f"says{origin}"
                 )
-            result = self._run([*gpg, "--import", key])
-            if result.returncode == 0:
-                result = self._run([*gpg, "--export", fingerprint])
-            if result.returncode != 0 or not result.stdout:
-                raise ContentsError(self._failure(f"repository {name}: gpg can't export its key {fingerprint}", result))
+            self._run([*gpg, "--import", key], f"repository {name}: gpg can't import its key {fingerprint}")
+            exported = self._run([*gpg, "--export", fingerprint], f"repository {name}: gpg can't export its key")
+        if not exported:
+            raise ContentsError(f"repository {name}: gpg exported nothing for its key {fingerprint}")
         keyring = f"{KEYRINGS}/runnerd-{name}.gpg"
+        source = (
+            Deb822()
+            .field("Types", "deb")
+            .field("URIs", repository["url"])
+            .field("Suites", repository["suite"])
+            .field("Components", *repository["components"])
+            .field("Signed-By", keyring)
+            .text()
+        )
         os.makedirs(KEYRINGS, 0o755, exist_ok=True)
-        self._write(keyring, result.stdout)
-        fields = [
-            ("Types", "deb"),
-            ("URIs", repository["url"]),
-            ("Suites", repository["suite"]),
-            ("Components", " ".join(repository["components"])),
-            ("Signed-By", keyring),
-        ]
-        source = f"{SOURCES}/runnerd-{name}.sources"
-        self._write(source, "".join(f"{field}: {value}\n" for field, value in fields).encode())
-        print(f"repository {name}: key {fingerprint} checked, in {keyring}; source {source}")
+        self._write(keyring, exported)
+        path = f"{SOURCES}/runnerd-{name}.sources"
+        self._write(path, source.encode())
+        print(f"repository {name}: key {fingerprint} checked, in {keyring}; source {path}")
+
+    @staticmethod
+    def _bounded(text: str) -> str:
+        """
+        :param text: context for an error: a URL, a list.
+        :return: the text, cut to CONTEXT_CHARACTERS.
+        """
+        return text if len(text) <= CONTEXT_CHARACTERS else text[:CONTEXT_CHARACTERS] + "..."
 
     @staticmethod
     def _cause(result: subprocess.CompletedProcess) -> str:
         """
         :param result: a program that failed.
         :return: its errors as apt marks them (Err:, E:), or its warnings (W:), or else its last lines: CAUSE_LINES of
-            them at most, on one line.
+            them at most, each cut to CONTEXT_CHARACTERS, on one line.
         """
         lines = [
-            line.strip()
+            line.strip()[:CONTEXT_CHARACTERS]
             for output in (result.stdout, result.stderr)
             for line in output.decode("utf-8", errors="replace").splitlines()
             if line.strip()
@@ -319,14 +367,34 @@ class Contents:
         if not isinstance(value, str) or not form.fullmatch(value) or (length is not None and len(value) > length):
             raise ContentsError(f"{what} {value!r} isn't of the form runnerd takes")
 
-    @classmethod
-    def _failure(cls, what: str, result: subprocess.CompletedProcess) -> str:
+    def _check_names(self) -> None:
         """
-        :param what: what failed.
-        :param result: the program that failed.
-        :return: the error: what failed, the program's exit code, and what it said.
+        Checks that apt knows a package by each name, exactly. Given a name it doesn't know, apt-get install reads it as
+        a pattern (libzstd. selects libzstd1), or, ending in + or -, as a package to install or to remove.
+
+        :raises ContentsError: naming the first package that apt doesn't know, and the others.
         """
-        return f"{what} ({result.args[0]} exited {result.returncode}): {cls._cause(result)}"
+        listed = self._run(["apt-cache", "pkgnames"], "apt-cache can't list the packages apt knows")
+        known = set(listed.decode("utf-8", errors="replace").split())
+        unknown = [package for package in self.packages if package not in known]
+        if unknown:
+            more = f", nor {self._bounded(', '.join(unknown[1:]))}" if unknown[1:] else ""
+            raise ContentsError(f"package {unknown[0]}: apt knows no package of that exact name{more}")
+
+    @staticmethod
+    def _execute(argv: List[str], what: str, context: str = "") -> subprocess.CompletedProcess:
+        """
+        :param argv: a program, by name (sudo's PATH finds it), and its arguments.
+        :param what: what is done, for the error.
+        :param context: where the item comes from, for the error.
+        :return: the finished program, its output as bytes, whatever its exit code.
+        :raises ContentsError: when the program can't start.
+        """
+        environment = dict(os.environ, DEBIAN_FRONTEND="noninteractive")
+        try:
+            return subprocess.run(argv, stdin=subprocess.DEVNULL, capture_output=True, env=environment, check=False)
+        except OSError as error:
+            raise ContentsError(f"{what}: could not run {argv[0]}: {error.strerror or error}{context}") from None
 
     @staticmethod
     def _list(document: Dict[str, object], key: str, kind: type) -> list:
@@ -359,17 +427,20 @@ class Contents:
                 after = None
         return found
 
-    @staticmethod
-    def _run(argv: List[str]) -> subprocess.CompletedProcess:
+    @classmethod
+    def _run(cls, argv: List[str], what: str, context: str = "") -> bytes:
         """
-        :param argv: a program, by name (sudo's PATH finds it), and its arguments.
-        :return: the finished program, its output as bytes; one that couldn't start exits 127.
+        :param argv: a program, by name, and its arguments.
+        :param what: what is done, for the error.
+        :param context: where the item comes from, for the error: after the cause.
+        :return: the program's standard output.
+        :raises ContentsError: when the program can't start or exits non-zero: what failed, the exit code and the
+            program's errors, then the context.
         """
-        environment = dict(os.environ, DEBIAN_FRONTEND="noninteractive")
-        try:
-            return subprocess.run(argv, stdin=subprocess.DEVNULL, capture_output=True, env=environment, check=False)
-        except OSError as error:
-            return subprocess.CompletedProcess(argv, 127, b"", str(error).encode())
+        result = cls._execute(argv, what, context)
+        if result.returncode != 0:
+            raise ContentsError(f"{what}: {argv[0]} exited {result.returncode}: {cls._cause(result)}{context}")
+        return result.stdout
 
     def _update(self) -> None:
         """
@@ -377,16 +448,16 @@ class Contents:
 
         :raises ContentsError: when the update fails, naming the repositories whose URLs apt's errors name.
         """
-        result = self._run(["apt-get", "-o", APT_LOCK, "update", "--error-on=any"])
+        result = self._execute(["apt-get", "-o", APT_LOCK, "update", "--error-on=any"], "apt-get update failed")
         if result.returncode != 0:
             cause = self._cause(result)
-            failed = [
-                f"repository {repository['name']} ({repository['url']})"
-                for repository in self.repositories
-                if str(repository["url"]).rstrip("/") in cause
-            ]
-            what = "apt-get update failed" + (f" for {', '.join(failed)}" if failed else "")
-            raise ContentsError(self._failure(what, result))
+            failed = [repository for repository in self.repositories if str(repository["url"]).rstrip("/") in cause]
+            what = "apt-get update failed"
+            context = ""
+            if failed:
+                what += f" for repository {', '.join(str(repository['name']) for repository in failed)}"
+                context = f" ({self._bounded(', '.join(str(repository['url']) for repository in failed))})"
+            raise ContentsError(f"{what}: apt-get exited {result.returncode}: {cause}{context}")
         print("apt's lists are up to date")
 
     @staticmethod
@@ -644,7 +715,8 @@ class SlotContents:
                 "packages",
                 package,
                 CONTENTS_PACKAGE,
-                "a Debian package name (lowercase letters, digits, +, - and ., two or more, from a letter or digit)",
+                "a Debian package name (lowercase letters, digits, +, - and ., two or more, from a letter or digit, "
+                "not ending in -)",
             )
         images = cls._strings(
             raw, "prepull_images", "prepull_images is a list of images to pre-pull, such as postgres:18"
