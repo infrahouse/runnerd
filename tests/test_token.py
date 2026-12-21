@@ -6,12 +6,17 @@ carries the command's standard error, cut short, and never its standard output, 
 The stand-in commands are this Python, run with -c: they work on every host.
 """
 
+import io
 import logging
+import pathlib
+import subprocess
 import sys
 import threading
 import time
 import traceback
-from typing import Callable, List
+import urllib.error
+import urllib.request
+from typing import Callable, List, Tuple
 
 import pytest
 from conftest import FakeMultipassCLI
@@ -138,7 +143,9 @@ def test_empty_output(token_config: Callable[[str], Config]) -> None:
 
 
 @pytest.mark.parametrize(
-    "printed", [TOKEN + "\\nwarning: a newer version is out", TOKEN + " " + TOKEN, TOKEN + "\\x07"]
+    "printed",
+    [TOKEN + "\\nwarning: a newer version is out", TOKEN + " " + TOKEN, TOKEN + "\\x07"],
+    ids=["second line", "space", "control character"],
 )
 def test_output_that_isnt_one_token_is_refused_without_being_repeated(
     token_config: Callable[[str], Config], printed: str
@@ -201,3 +208,151 @@ def test_the_token_reaches_no_log_when_the_command_fails(
     assert "the token command (" in caplog.text and "exited 1: Error: no installation" in caplog.text
     assert TOKEN not in caplog.text
     assert all(TOKEN not in (record.getMessage() + (record.exc_text or "")) for record in caplog.records)
+
+
+# A token of the newer, longer kind: GitHub's installation tokens have no fixed length.
+LONG_TOKEN = "ghs_" + "abcdefghij" * 20
+# An App's JWT, as an echo of the request might show it.
+JWT = "eyJhbGciOiJSUzI1NiJ9" + "." + "eyJpc3MiOiIxIn0" + "." + "c2lnbmF0dXJl"
+
+
+@pytest.mark.parametrize(
+    "said",
+    [
+        # The command echoes what it printed on its standard output, the token.
+        f"Error: GitHub answered for {TOKEN}",
+        # A token of GitHub's forms that the command never printed, a long one among them, and a JWT.
+        f"Error: refused {LONG_TOKEN} and {JWT}",
+        f"Error: request had Authorization: Bearer {TOKEN}xyz",
+    ],
+    ids=["echo", "forms", "bearer"],
+)
+def test_a_failing_command_that_echoes_a_credential_doesnt_pass_it_on(
+    token_config: Callable[[str], Config], said: str
+) -> None:
+    """
+    A failing command whose standard error holds the token it printed, or anything of a GitHub credential's form: the
+    error keeps the exit code and the rest of the line, and none of the credential, not even part of it.
+    """
+    config = token_config(f"print({TOKEN!r}); sys.stdout.flush(); print({said!r}, file=sys.stderr); sys.exit(1)")
+    with pytest.raises(GitHubError) as raised:
+        config.token()
+    message = str(raised.value)
+    assert "exited 1: Error: " in message and "[REDACTED]" in message
+    for credential in (TOKEN, LONG_TOKEN, JWT, TOKEN[-12:], LONG_TOKEN[-12:]):
+        assert credential not in StandIn.everything_said(raised.value)
+
+
+def test_a_credential_at_the_cut_is_scrubbed_first(token_config: Callable[[str], Config]) -> None:
+    """A credential where the standard error is cut short is scrubbed before the cut: no part of it is left."""
+    config = token_config(f"print({TOKEN!r} + 'y' * 490, file=sys.stderr); sys.exit(1)")
+    with pytest.raises(GitHubError) as raised:
+        config.token()
+    assert TOKEN[-10:] not in StandIn.everything_said(raised.value)
+
+
+def test_a_command_that_runs_out_of_time_and_echoes_the_token(
+    token_config: Callable[[str], Config], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A command that echoes the token on its standard error and then hangs: the timeout's error doesn't hold it."""
+    monkeypatch.setattr(runnerd, "TOKEN_COMMAND_SECONDS", 1)
+    config = token_config(
+        f"print({TOKEN!r}); sys.stdout.flush(); print('Error: no answer for ' + {TOKEN!r}, file=sys.stderr); "
+        "sys.stderr.flush(); time.sleep(60)"
+    )
+    with pytest.raises(GitHubError, match="took over 1 s") as raised:
+        config.token()
+    assert "Error: no answer for [REDACTED]" in str(raised.value)
+    assert TOKEN not in StandIn.everything_said(raised.value)
+
+
+class NoPartialOutput(subprocess.Popen):
+    """Popen whose communicate() times out as on Windows: the TimeoutExpired carries none of the output so far."""
+
+    def communicate(self, *args: object, **kwargs: object) -> Tuple[object, object]:
+        """
+        :return: what Popen.communicate returns.
+        :raises subprocess.TimeoutExpired: without output or stderr, when the real one times out.
+        """
+        try:
+            return super().communicate(*args, **kwargs)
+        except subprocess.TimeoutExpired as expired:
+            raise subprocess.TimeoutExpired(self.args, expired.timeout) from None
+
+
+def test_a_timeout_without_partial_output_still_says_what_the_command_said(
+    token_config: Callable[[str], Config], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """
+    On Windows a timeout's exception holds no output: runnerd still collects the command's standard error once it has
+    killed it, within a bound, and says it.
+    """
+    monkeypatch.setattr(runnerd, "TOKEN_COMMAND_SECONDS", 1)
+    monkeypatch.setattr(runnerd.subprocess, "Popen", NoPartialOutput)
+    config = token_config(
+        f"print({TOKEN!r}); sys.stdout.flush(); print('Error: waiting for KMS', file=sys.stderr); "
+        "sys.stderr.flush(); time.sleep(60)"
+    )
+    with pytest.raises(GitHubError) as raised:
+        config.token()
+    assert str(raised.value).endswith(": Error: waiting for KMS")
+    assert TOKEN not in StandIn.everything_said(raised.value)
+
+
+def test_a_token_file_that_isnt_utf_8_is_a_clean_error(config_path: Callable[..., str], tmp_path: pathlib.Path) -> None:
+    """A token file with a byte that isn't UTF-8 after the token: a GitHubError that holds nothing of the file."""
+    token_file = tmp_path / "token-bytes"
+    token_file.write_bytes(TOKEN.encode() + b"\xff\n")
+    with pytest.raises(GitHubError, match="isn't UTF-8 text") as raised:
+        Config(config_path(token_file=str(token_file))).token()
+    assert TOKEN not in StandIn.everything_said(raised.value)
+    assert raised.value.__cause__ is None and raised.value.__context__ is None
+
+
+class Reflecting:  # pylint: disable=too-few-public-methods
+    """urlopen, as a GitHub, or a proxy in front of it, that reflects the request's Authorization in its error."""
+
+    def __init__(self, kind: str) -> None:
+        """
+        :param kind: http, for an HTTP error whose reason and body hold the Authorization; transport, for a
+            connection error whose reason does.
+        """
+        self.kind = kind
+
+    def urlopen(self, request: urllib.request.Request, **_options: object) -> io.BytesIO:
+        """
+        :param request: the request runnerd sends.
+        :raises urllib.error.HTTPError: a 401 that reflects the Authorization, for http.
+        :raises urllib.error.URLError: a refusal that reflects it, for transport.
+        """
+        authorization = request.get_header("Authorization")
+        if self.kind == "http":
+            body = io.BytesIO(f'{{"message": "Bad credentials", "sent": "{authorization}"}}'.encode())
+            raise urllib.error.HTTPError(request.full_url, 401, f"Unauthorized {authorization}", {}, body)
+        raise urllib.error.URLError(f"proxy refused {authorization}")
+
+
+@pytest.mark.parametrize("kind, kept", [("http", "401 "), ("transport", "proxy refused ")])
+def test_a_github_error_that_reflects_the_token_doesnt_pass_it_on(
+    config_path: Callable[..., str],
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    kind: str,
+    kept: str,
+) -> None:
+    """
+    GitHub's answer, or a connection error, that reflects the Authorization header: the GitHubError keeps the status or
+    the cause, and holds no token, nor does anything it was raised from, nor the logged traceback.
+    """
+    token_file = tmp_path / "token-file"
+    token_file.write_text(TOKEN + "\n", encoding="utf-8")
+    monkeypatch.setattr(runnerd.urllib.request, "urlopen", Reflecting(kind).urlopen)
+    with caplog.at_level(logging.DEBUG, logger="runnerd"):
+        with pytest.raises(GitHubError) as raised:
+            GitHub(Config(config_path(token_file=str(token_file)))).busy(7)
+        logging.getLogger("runnerd").error("[mac-1] failed", exc_info=raised.value)
+    assert f"GitHub GET /orgs/example/actions/runners/7: {kept}" in str(raised.value)
+    assert TOKEN not in StandIn.everything_said(raised.value)
+    assert TOKEN not in caplog.text
+    assert raised.value.__cause__ is None and raised.value.__context__ is None
