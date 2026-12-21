@@ -512,10 +512,11 @@ LAUNCH_TIMEOUT_SECONDS = 1800
 # once. multipass launch gets 450 s of it (see LAUNCH_REPORT_SECONDS): 85 s more than the slowest of those builds took
 # in all, room for 2 or 3 more slots at once.
 LAUNCH_BUDGET_SECONDS = 480
-# Linux, build: a slot whose launch hung is launched again at once with this budget, while the other slots go on
-# launching or installing the pool's contents: the first launches' budget, which is sized for slots building at once.
-RETRY_BUDGET_SECONDS = LAUNCH_BUDGET_SECONDS
-# Linux, build: the other waits of a slot's build, bounded so that a slot that hangs twice fails the build within 27
+# Linux, build: the slots whose launch hung are launched again with this budget, once the other slots have launched and
+# before any of them installs the pool's contents: alone, or with the few that hung with them, while no other slot
+# launches or installs anything. 3 slots at once were built in 260 to 275 s in all; multipass launch gets 330 s.
+RETRY_BUDGET_SECONDS = 360
+# Linux, build: the other waits of a slot's build, bounded so that a slot that hangs twice fails the build within 25
 # minutes (see Build): the multipass list before a slot's first launch, the stop, and the snapshot. On EC2 a slot's
 # whole build took 365 s at most, the launch (apt, Docker, the runner, an image) most of it. There is no list before
 # the stop: a list asks every running instance for its addresses, so beside a slot whose launch hangs it waits on that
@@ -2492,32 +2493,32 @@ class Slot(threading.Thread):
 
 class Build:  # pylint: disable=too-few-public-methods
     """
-    build: builds every slot at once, each in a thread of its own: launches it from the cloud-init file, installs the
-    pool's contents in it (see SlotContents), stops it, and snapshots it.
+    build: launches every slot from the cloud-init file at once, a thread each; once they have all launched, installs
+    the pool's contents in each (see SlotContents), stops it, and snapshots it.
 
     Bounded (Linux), each launch has a budget (see Multipass.launch), and a slot whose launch hangs (MultipassTimeout)
-    is looked into (_diagnose), deleted (_purge), and launched again at once by its own thread, with the first
-    launch's budget: the other slots go on meanwhile, launching or installing their contents, as the slots launching
-    together in the first place do. A second hang fails the slot. Only a hang is retried: a launch that fails (a
-    cloud-init error, no ready marker, a wrong fingerprint on Docker's key) stays a failure, whose cause a retry would
-    hide, and so do
-    contents that fail or run out of their time (SlotContentsError), which are no hang. Not bounded (Mac and Windows),
-    a hang is a failure like any other, every command has the time it always had, and the contents get
-    LAUNCH_TIMEOUT_SECONDS.
+    is looked into (_diagnose) and deleted (_purge), and launched again once the other slots have launched: the slots
+    that hung, together, which in all but the rarest build is one slot alone. No other slot launches or installs
+    anything meanwhile: the contents wait until the second launches are over. A second hang fails the slot, and the
+    build with it, at once (_give_up): the slots that have launched, and any whose second launch works after that, are
+    deleted unbuilt instead of finished, so that no contents' time keeps build from failing. Only a hang is retried: a
+    launch that fails (a cloud-init error, no ready marker, a wrong fingerprint on Docker's key) stays a failure, whose
+    cause a retry would hide, and so do contents that fail or run out of their time (SlotContentsError), which are no
+    hang; the other slots are built all the same. Not bounded (Mac and Windows), a hang is a failure like any other,
+    every command has the time it always had, and the contents get LAUNCH_TIMEOUT_SECONDS.
 
-    Bounded, every wait of a slot's build has a bound:
-    - before its first launch, a list (BUILD_LIST_SECONDS, 30 s) and, with --force over a slot that exists, its delete
-      (PURGE_SECONDS, 120 s): 150 s;
-    - a launch, cloud-init and the ready check: the budget + 2 * LAUNCH_STEP_SECONDS, 510 s, the first time and the
-      second;
+    Bounded, every wait of the build has a bound:
+    - before a slot's first launch, a list (BUILD_LIST_SECONDS, 30 s) and, with --force over a slot that exists, its
+      delete (PURGE_SECONDS, 120 s): 150 s;
+    - a launch, cloud-init and the ready check: the budget + 2 * LAUNCH_STEP_SECONDS, 510 s; 390 s the second time;
     - after a hang, the diagnosis (5 * DIAGNOSE_SECONDS) and the purge (PURGE_SECONDS + DIAGNOSE_SECONDS): 210 s;
-    - after a launch that worked, the contents (CONTENTS_SECONDS, 600 s), the stop and the snapshot (90 + 90 s, and no
+    - once the launches are over, the contents (CONTENTS_SECONDS, 600 s), the stop and the snapshot (90 + 90 s, and no
       list: see BUILD_LIST_SECONDS): 780 s.
-    A slot is built within 150 + 510 + 780 = 1440 s when its launch doesn't hang. A slot that hangs twice is logged as
-    not built within 150 + 510 + 210 + 510 = 1380 s, and deleted within 1380 + 210 = 1590 s, whatever the other slots'
-    contents take. A slot whose second launch works is built within 1380 + 780 = 2160 s. build returns once every slot
-    is done: within 1440 s with no hang, within 1590 s when the only slot whose launch hung hangs twice, and within
-    2160 s at worst. Without --force, 120 s sooner.
+    The second round starts within 150 + 510 + 210 = 870 s of the start. A slot that hangs again is logged as not built
+    within 870 + 390 = 1260 s; the launched slots are then deleted (PURGE_SECONDS) while it is looked into and deleted,
+    and build returns 1 within 1260 + 210 = 1470 s, whatever the other slots' launches did. With no hang, build returns
+    within 150 + 510 + 780 = 1440 s; when a slot's second launch works, within 1260 + 780 = 2040 s. Without --force,
+    120 s sooner.
     """
 
     def __init__(self, config: Config, multipass: Multipass, force: bool, bounded: bool):
@@ -2537,12 +2538,20 @@ class Build:  # pylint: disable=too-few-public-methods
         else:
             self.list_timeout, self.snapshot_timeout = MULTIPASS_TIMEOUT_SECONDS, SNAPSHOT_TIMEOUT_SECONDS
             self.contents_timeout = LAUNCH_TIMEOUT_SECONDS
-        # The slots built, in the order their threads got there: a thread that ended on an unexpected error never does.
+        # The slots launched and ready, those built, and those whose launch hung once and that were deleted, in the
+        # order their threads got there: a thread that ended on an unexpected error never gets to any of them.
+        self.launched: List[str] = []
         self.built: List[str] = []
+        self.hung: List[str] = []
+        # The slot that hung twice, once one has: the build has failed, and no slot is finished any more (_give_up).
+        self.hung_twice: Optional[str] = None
+        # Held while launched or hung_twice change.
+        self.lock = threading.Lock()
 
     def run(self) -> int:
         """
-        Builds the slots, a thread each, and returns once every one is built or has failed.
+        Launches the slots, then those whose launch hung again; then, unless a slot hung twice, installs the pool's
+        contents in every slot that has launched, and stops and snapshots it.
 
         :return: 0 when every slot is built (or already exists, without force), 1 otherwise.
         """
@@ -2551,57 +2560,18 @@ class Build:  # pylint: disable=too-few-public-methods
             LOG.info("the slots get base.yaml's setup alone: the config names no packages, apt repositories or images")
         else:
             LOG.info("the slots get base.yaml's setup and the pool's contents: %s", self.config.contents.summary())
-        threads = [threading.Thread(target=self._build_one, args=(name,)) for name in names]
-        for thread in threads:
-            thread.start()
-        for thread in threads:
-            thread.join()
+        self._round(self._launch_one, names, False)
+        if self.hung:
+            hung = [name for name in names if name in self.hung]
+            LOG.info("launching %s again, alone, now that the other slots have launched", ", ".join(hung))
+            self._round(self._launch_one, hung, True)
+        if self.hung_twice is None:
+            self._round(self._finish_one, [name for name in names if name in self.launched])
         failures = [name for name in names if name not in self.built]
         if failures:
             LOG.error("failed: %s", ", ".join(failures))
             return 1
         return 0
-
-    def _build_one(self, name: str) -> None:
-        """
-        Builds one slot, in a thread of its own: launches it, deleting it first if it exists and --force says so, and
-        launches it again if the launch hangs (bounded); then installs the pool's contents in it, stops it, and
-        snapshots it. A failure is logged; contents that fail say what failed.
-
-        :param name: the slot.
-        """
-        try:
-            if self.multipass.state(name, self.list_timeout) is not None:
-                if not self.force:
-                    LOG.info("[%s] exists; --force rebuilds it", name)
-                    self.built.append(name)
-                    return
-                if self.bounded:
-                    # The list above found it: no second one, as Multipass.delete would make.
-                    self.multipass.run("delete", "--purge", name, timeout=PURGE_SECONDS)
-                else:
-                    self.multipass.delete(name)
-            LOG.info("[%s] launching from %s", name, self.config.cloud_init)
-            for again in (False, True):
-                budget = (RETRY_BUDGET_SECONDS if again else LAUNCH_BUDGET_SECONDS) if self.bounded else None
-                try:
-                    self.multipass.launch(name, self.config, budget)
-                    break
-                except MultipassTimeout as error:
-                    if not self.bounded:
-                        raise
-                    self._hung(name, again, error)
-                    if again:
-                        return
-                    LOG.info("[%s] launching it again", name)
-            self.config.contents.install(self.multipass, name, self.contents_timeout)
-            self._snapshot(name)
-            LOG.info("[%s] built", name)
-            self.built.append(name)
-        except SlotContentsError as error:
-            LOG.error("[%s] build failed: %s", name, error)
-        except MultipassError:
-            LOG.exception("[%s] build failed", name)
 
     def _diagnose(self, name: str) -> None:
         """
@@ -2632,22 +2602,100 @@ class Build:  # pylint: disable=too-few-public-methods
         )
         self._report(name, "cloud-init in it", [path, "exec", name, "--", "cloud-init", "status", "--long"])
 
+    def _discard(self, name: str) -> None:
+        """
+        Deletes a slot that has launched, once another has hung twice: the build has failed, and the slot isn't
+        finished. Deleted, the next build doesn't take it for built.
+
+        :param name: the slot.
+        """
+        LOG.warning(
+            "[%s] not built: %s hung twice, and the build fails at once: deleting it, so that the next build builds it",
+            name,
+            self.hung_twice,
+        )
+        try:
+            self.multipass.run("delete", "--purge", name, timeout=PURGE_SECONDS)
+        except MultipassError:
+            LOG.exception(
+                "[%s] could not be deleted: delete it (multipass delete --purge %s) before the next build", name, name
+            )
+
+    def _finish_one(self, name: str) -> None:
+        """
+        Finishes one slot that has launched, in a thread of its own: installs the pool's contents in it, stops it, and
+        snapshots it. A failure is logged; contents that fail say what failed.
+
+        :param name: the slot.
+        """
+        try:
+            self.config.contents.install(self.multipass, name, self.contents_timeout)
+            self._snapshot(name)
+            LOG.info("[%s] built", name)
+            self.built.append(name)
+        except SlotContentsError as error:
+            LOG.error("[%s] build failed: %s", name, error)
+        except MultipassError:
+            LOG.exception("[%s] build failed", name)
+
+    def _give_up(self, name: str) -> List[threading.Thread]:
+        """
+        After a slot's second hang: the build has failed. Deletes every slot that has launched, each in a thread of its
+        own, while the slot that hung is looked into: none will be finished.
+
+        :param name: the slot that hung twice.
+        :return: the threads that delete them, started, for the slot's thread to wait for; none when another slot
+            hung twice before.
+        """
+        with self.lock:
+            if self.hung_twice is not None:
+                return []
+            self.hung_twice = name
+            deletions = [threading.Thread(target=self._discard, args=(other,)) for other in self.launched]
+        for thread in deletions:
+            thread.start()
+        return deletions
+
     def _hung(self, name: str, again: bool, error: MultipassTimeout) -> None:
         """
-        After the slot's launch hung: logs it, looks into it, and deletes it: to be launched again the first time, and
-        so that the next build doesn't take it for built the second.
+        After the slot's launch hung: logs it, looks into it, and deletes it: to be launched again the first time (run()
+        does), and so that the next build doesn't take it for built the second, when the build fails at once
+        (_give_up).
 
         :param name: the slot.
         :param again: whether its launch hung once already.
         :param error: what hung.
         :raises MultipassError: when the slot can't be deleted (see _purge): then it isn't launched again.
         """
+        deletions: List[threading.Thread] = []
         if again:
             LOG.error("[%s] the launch hung again (%s): not built", name, error)
+            deletions = self._give_up(name)
         else:
             LOG.error("[%s] the launch hung (%s): deleting the slot, to launch it again", name, error)
-        self._diagnose(name)
-        self._purge(name)
+        try:
+            self._diagnose(name)
+            self._purge(name)
+        finally:
+            # The launched slots' deletions run meanwhile: done by the time this slot's thread is.
+            for thread in deletions:
+                thread.join()
+        if not again:
+            self.hung.append(name)
+
+    def _round(self, step: Callable[..., None], names: List[str], *args: object) -> None:
+        """
+        Runs a step of the build for the slots at once, a thread each, and returns once every one has done it or failed.
+
+        :param step: _launch_one or _finish_one.
+        :param names: the slots.
+        :param args: the step's arguments after the slot's name.
+        """
+        threads = [threading.Thread(target=step, args=(name, *args)) for name in names]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
 
     def _snapshot(self, name: str) -> None:
         """
@@ -2664,6 +2712,43 @@ class Build:  # pylint: disable=too-few-public-methods
             self.multipass.stop(name)
         if self.config.reset == "snapshot":
             self.multipass.snapshot(name, timeout=self.snapshot_timeout)
+
+    def _launch_one(self, name: str, again: bool) -> None:
+        """
+        Launches one slot, in a thread of its own, deleting it first if it exists and --force says so. A hang, bounded,
+        has run() launch it again; a second hang fails the build at once (_give_up). A failure is logged.
+
+        :param name: the slot.
+        :param again: True when its launch hung once already, and the slot was deleted: a second hang fails it.
+        """
+        try:
+            if not again and self.multipass.state(name, self.list_timeout) is not None:
+                if not self.force:
+                    LOG.info("[%s] exists; --force rebuilds it", name)
+                    self.built.append(name)
+                    return
+                if self.bounded:
+                    # The list above found it: no second one, as Multipass.delete would make.
+                    self.multipass.run("delete", "--purge", name, timeout=PURGE_SECONDS)
+                else:
+                    self.multipass.delete(name)
+            LOG.info("[%s] launching from %s", name, self.config.cloud_init)
+            budget = (RETRY_BUDGET_SECONDS if again else LAUNCH_BUDGET_SECONDS) if self.bounded else None
+            try:
+                self.multipass.launch(name, self.config, budget)
+            except MultipassTimeout as error:
+                if not self.bounded:
+                    raise
+                self._hung(name, again, error)
+                return
+            with self.lock:
+                if self.hung_twice is None:
+                    self.launched.append(name)
+                    return
+            # Another slot hung twice while this one launched again.
+            self._discard(name)
+        except MultipassError:
+            LOG.exception("[%s] build failed", name)
 
     def _purge(self, name: str) -> None:
         """
