@@ -8,6 +8,7 @@ The script that installs them in the slot has its own tests, in test_slot_conten
 import json
 import logging
 import math
+import pathlib
 import threading
 from typing import List
 
@@ -483,6 +484,10 @@ def test_the_bounds_in_the_docstring_add_up() -> None:
     docstring = " ".join(Build.__doc__.split())
     for bound in ("870 s", "1260 s", "1470 s", "2250 s", "1440 s"):
         assert bound in docstring
+    readme = " ".join((pathlib.Path(__file__).parent.parent / "README.md").read_text(encoding="utf-8").split())
+    for bound in ("within 1260 s (21 minutes)", "within 2250 s (under 38 minutes)", "within 1440 s (24 minutes)"):
+        assert bound in readme
+    assert f"`CONTENTS_SECONDS`, {CONTENTS_SECONDS} s" in readme
 
 
 def test_summary_names_what_the_slots_get(config_path) -> None:
