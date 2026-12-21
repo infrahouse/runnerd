@@ -338,22 +338,14 @@ class Contents:
         """
         return text if len(text) <= CONTEXT_CHARACTERS else text[:CONTEXT_CHARACTERS] + "..."
 
-    @staticmethod
-    def _cause(result: subprocess.CompletedProcess) -> str:
+    @classmethod
+    def _cause(cls, result: subprocess.CompletedProcess) -> str:
         """
         :param result: a program that failed.
-        :return: its errors as apt marks them (Err:, E:), or its warnings (W:), or else its last lines: CAUSE_LINES of
-            them at most, each cut to CONTEXT_CHARACTERS, on one line.
+        :return: why, for an error: its first CAUSE_LINES reasons (see _reasons), each cut to CONTEXT_CHARACTERS, on one
+            line.
         """
-        lines = [
-            line.strip()[:CONTEXT_CHARACTERS]
-            for output in (result.stdout, result.stderr)
-            for line in output.decode("utf-8", errors="replace").splitlines()
-            if line.strip()
-        ]
-        errors = [line for line in lines if line.startswith(("Err:", "E:"))]
-        warnings = [line for line in lines if line.startswith("W:")]
-        return " | ".join((errors or warnings)[:CAUSE_LINES] or lines[-CAUSE_LINES:]) or "it said nothing"
+        return " | ".join(line[:CONTEXT_CHARACTERS] for line in cls._reasons(result)[:CAUSE_LINES]) or "it said nothing"
 
     @staticmethod
     def _check(what: str, value: object, form: "re.Pattern", length: Optional[int] = None) -> None:
@@ -427,6 +419,23 @@ class Contents:
                 after = None
         return found
 
+    @staticmethod
+    def _reasons(result: subprocess.CompletedProcess) -> List[str]:
+        """
+        :param result: a program that failed.
+        :return: the lines that say why, whole: its errors as apt marks them (Err:, E:), or else its warnings (W:), or
+            else its last CAUSE_LINES lines.
+        """
+        lines = [
+            line.strip()
+            for output in (result.stdout, result.stderr)
+            for line in output.decode("utf-8", errors="replace").splitlines()
+            if line.strip()
+        ]
+        errors = [line for line in lines if line.startswith(("Err:", "E:"))]
+        warnings = [line for line in lines if line.startswith("W:")]
+        return errors or warnings or lines[-CAUSE_LINES:]
+
     @classmethod
     def _run(cls, argv: List[str], what: str, context: str = "") -> bytes:
         """
@@ -451,7 +460,17 @@ class Contents:
         result = self._execute(["apt-get", "-o", APT_LOCK, "update", "--error-on=any"], "apt-get update failed")
         if result.returncode != 0:
             cause = self._cause(result)
-            failed = [repository for repository in self.repositories if str(repository["url"]).rstrip("/") in cause]
+            # In apt's whole error lines, not in the cause cut for the error: a long URL can end past the cut. A URL is
+            # the repository's when its suite (" noble") or its dists/ follows it: a URL that only begins another isn't.
+            reasons = self._reasons(result)
+            failed = [
+                repository
+                for repository in self.repositories
+                if any(
+                    re.search(re.escape(str(repository["url"]).rstrip("/")) + r"(?:/dists/|/? )", line)
+                    for line in reasons
+                )
+            ]
             what = "apt-get update failed"
             context = ""
             if failed:
