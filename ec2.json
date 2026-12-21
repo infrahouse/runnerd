@@ -8,6 +8,44 @@
   "disk": "30G",
   "cloud_init": "/root/runnerd/base.yaml",
   "labels": ["self-hosted", "Linux", "X64", "noble", "ci"],
-  "token_file": "/etc/runnerd/github-token",
-  "reset": "snapshot"
+  "token_command": [
+    "/usr/local/bin/ih-github",
+    "runner-app-token",
+    "--app-id",
+    "<github_app_id>",
+    "--kms-key-arn",
+    "<github_app_kms_key_arn>",
+    "--org",
+    "infrahouse"
+  ],
+  "reset": "snapshot",
+  "apt_repositories": [
+    {
+      "name": "infrahouse-release",
+      "url": "https://release-noble.infrahouse.com/",
+      "suite": "noble",
+      "components": ["main"],
+      "key_url": "https://release-noble.infrahouse.com/DEB-GPG-KEY-release-noble.infrahouse.com",
+      "key_fingerprint": "F251F649638B680236DCF9BB8FF1CE88CA0D5F6D"
+    }
+  ],
+  "packages": [
+    "debhelper",
+    "devscripts",
+    "golang",
+    "net-tools",
+    "nodejs",
+    "python3-virtualenv",
+    "reprepro",
+    "s3fs",
+    "skeema",
+    "sysstat",
+    "yamllint",
+    "awscli",
+    "infrahouse-toolkit",
+    "osv-scanner",
+    "packer",
+    "trivy"
+  ],
+  "prepull_images": []
 }

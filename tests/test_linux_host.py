@@ -615,7 +615,12 @@ def test_the_readme_says_where_each_file_goes() -> None:
     assert command[1] == "/root/runnerd/runnerd.py" and "| `/root/runnerd/` |" in readme.table
     assert command[command.index("--config") + 1] == where["ec2.json"]
     example = json.loads((REPOSITORY / "ec2.json").read_text(encoding="utf-8"))
-    assert f"| `{example['token_file']}`, while the config has `token_file` | 0600 |" in readme.table
+    assert example["token_command"][0] == "/usr/local/bin/ih-github"
+    assert (
+        "| | `/usr/local/bin/ih-github`, a link the `infrahouse-toolkit` package (2.75.0 or later) installs | |"
+        in readme.table
+    )
+    assert "| | `/etc/runnerd/github-token`, while the config has `token_file` | 0600 |" in readme.table
     assert example["cloud_init"] == "/root/runnerd/base.yaml"
     # Run from the clone, where an upgrade's pull brings its new version: not installed.
     assert where[f"linux/{NAMES_CHECK}"] == f"/root/runnerd/linux/{NAMES_CHECK}"

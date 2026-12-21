@@ -2,12 +2,12 @@
 
 Ephemeral GitHub Actions runners for a GitHub organization, in Ubuntu 24.04 VMs on a workstation or a Linux host.
 
-Each slot is a [Multipass](https://canonical.com/multipass) VM built once from `base.yaml` (Docker CE, the pinned
-runner, pre-pulled images) and snapshotted, stopped, as `clean`. For every job runnerd restores the slot to that
-snapshot, boots it, registers a one-job runner with GitHub's just-in-time (JIT) API, and starts the runner in the
-slot. The runner takes one job and exits, and the slot is restored again. Nothing a job leaves behind reaches the next
-job, and the GitHub token that registers runners stays on the host: a slot only ever sees its own one-job
-registration.
+Each slot is a [Multipass](https://canonical.com/multipass) VM built once from `base.yaml` (Docker CE and the pinned
+runner) and what the host's config adds to it (packages, apt repositories, pre-pulled images), and snapshotted,
+stopped, as `clean`. For every job runnerd restores the slot to that snapshot, boots it, registers a one-job runner
+with GitHub's just-in-time (JIT) API, and starts the runner in the slot. The runner takes one job and exits, and the
+slot is restored again. Nothing a job leaves behind reaches the next job, and the GitHub token that registers runners
+stays on the host: a slot only ever sees its own one-job registration.
 
 runnerd runs on macOS (Multipass on QEMU), on Windows 11 Pro (Multipass on Hyper-V) and on Ubuntu 24.04 (Multipass on
 QEMU with KVM: an EC2 instance with nested virtualization, say). It is one Python file with no dependencies outside
@@ -133,20 +133,96 @@ other keys have defaults.
 | `cloud_init` | The slots' cloud-init file, relative to the config file, or a full path; `base.yaml` if left out. |
 | `labels` | The runners' labels. |
 | `runner_group_id` | The runner group; 1 (Default) if left out. |
-| `token_file` or `token_command` | Exactly one: the token's file, or a command (an argument list) that prints it. |
+| `token_file` or `token_command` | Exactly one: the token's file, or a command that prints it (see GitHub token). |
 | `require_ac_power` | macOS: serve jobs only on AC power; `false` if left out. |
 | `reset` | `snapshot` (default) or `relaunch` (see Operating). |
 | `dynamic_memory` | Windows, with `reset: "snapshot"`: see above. Left out, every slot has its fixed `memory`. |
+| `apt_repositories` | apt repositories to add to the slots, each with its key's fingerprint (see Slot contents). |
+| `packages` | Debian packages to install in the slots, from Ubuntu's archive and `apt_repositories`. |
+| `prepull_images` | Images to pull into the slots, so that a job doesn't. |
 
-`base.yaml` pre-pulls `postgres:18` and sets the AWS SDKs' default region to `us-west-1`. Change both
-(`PREPULL_IMAGES` and the `region` line) to suit your jobs, then rebuild.
+`token_command` is a list of strings: the program, by its full path, then its arguments. It gets 60 s each time.
+
+`base.yaml` sets the AWS SDKs' default region to `us-west-1`: change its `region` line to suit your jobs, then
+rebuild. It pre-pulls no image: `prepull_images` does. `mac.json` and `windows.json` name `postgres:18`, which
+`base.yaml` pulled before.
+
+### Slot contents
+
+A pool adds to `base.yaml`'s slot in its config, without a fork of `base.yaml`: apt repositories, packages, and images
+to pre-pull. Each key may be left out; without them, a slot is `base.yaml`'s. The three, as in `ec2.json`, with fewer
+packages:
+
+```json
+"apt_repositories": [
+  {
+    "name": "infrahouse-release",
+    "url": "https://release-noble.infrahouse.com/",
+    "suite": "noble",
+    "components": ["main"],
+    "key_url": "https://release-noble.infrahouse.com/DEB-GPG-KEY-release-noble.infrahouse.com",
+    "key_fingerprint": "F251F649638B680236DCF9BB8FF1CE88CA0D5F6D"
+  }
+],
+"packages": ["golang", "packer", "skeema"],
+"prepull_images": []
+```
+
+- `packages`: Debian package names (lowercase letters, digits, `+`, `-` and `.`), from Ubuntu's archive or one of
+  `apt_repositories`.
+- `apt_repositories`: objects with all six keys. `name` (lowercase letters, digits and `-`) names the repository's
+  keyring and source in the slot. `url` and `key_url` are `https://` URLs, without a user, a query or a fragment.
+  `suite` and each of `components` are letters, digits and `._-`. `key_fingerprint` is the full fingerprint of the
+  key that signs the repository: 40 hex digits (64 for the newer keys), without spaces.
+- `prepull_images`: images as `docker pull` takes them: `postgres:18`, `ghcr.io/owner/tool:1.2`, or a name with
+  `@sha256:` and its digest.
+
+runnerd checks every value when it reads the config, and the config doesn't load if a value is of the wrong type, or
+holds anything outside those forms: whitespace, a quote, `;`, `$`, a backtick or a parenthesis among them.
+
+`build` installs the contents in each slot once the slot has launched and `base.yaml`'s setup has finished, before it
+stops the slot and takes the clean snapshot, so a job pays nothing for them. With `reset: "relaunch"`, every launch
+installs them too. runnerd sends the slot the values, as a JSON document, and the script that installs them
+(`SLOT_CONTENTS_SCRIPT` in `runnerd.py`), with `multipass transfer` from standard input: no file is written on the
+host. The script runs as root in the slot, checks every value again, and passes each to `curl`, `gpg`, `apt-get` or
+`docker` as an argument of its own, never through a shell. In this order:
+
+1. Each repository. Its key is downloaded from `key_url`. The file must hold one primary key, whose fingerprint is
+   `key_fingerprint`; only then does that key go into the repository's own keyring,
+   `/etc/apt/keyrings/runnerd-<name>.gpg`, which the repository's source,
+   `/etc/apt/sources.list.d/runnerd-<name>.sources`, names in `Signed-By`. No other source trusts the key.
+2. `apt-get update`, which fails if any source doesn't answer, and `apt-get install` of the packages.
+3. `docker pull` of each image.
+
+A failure fails that slot's build, and the log says what failed: a key that doesn't download, a key with another
+fingerprint (the log has both, and the repository's name), a repository that doesn't answer, a package apt doesn't
+know, an image that doesn't pull. It isn't a hung launch, and `build` doesn't try it again: fix the cause, then
+`build --force`. The slot is left as it is, with no snapshot, to be looked into (`multipass exec <slot> -- ...`).
+
+The contents have a time of their own, besides the launch's: on Linux, `CONTENTS_SECONDS`, 600 s, for the transfers
+and the install together; on a Mac and on Windows, 30 minutes. Contents that take longer fail the slot, as above: slow
+contents never pass for a hung launch. Why 600 s: apt's numbers for `ec2.json`'s packages on top of `base.yaml`'s are
+313 packages, 365 MB to download and 1279 MB installed (2026-12-21), and a whole slot's build, with `base.yaml`'s apt,
+Docker, the runner and an image, took 260 to 365 s on EC2. The log says how long each slot's contents took
+(`the pool's contents are in, after <n> s`).
+
+With `reset: "snapshot"`, the default, `run` doesn't apply the contents: every job boots the slot's clean snapshot,
+as `build` made it, and a change to the contents takes a rebuild (see Upgrading). With `reset: "relaunch"`, every
+launch installs the contents the config named when `run` started.
 
 ## GitHub token
 
-runnerd needs a token that may register and remove the organization's self-hosted runners: a fine-grained personal
-access token, resource owner **your organization**, organization permission **Self-hosted runners: Read and write**,
-nothing else. The account that creates it must have admin access to the organization: GitHub refuses runner
-registration to anyone else, whatever the token's permissions. Keep the token on the host only.
+runnerd needs a token that may register and remove the organization's self-hosted runners. It reads the token every
+time it calls GitHub, and keeps none. A workstation uses a fine-grained personal access token, in its keychain or a
+file. A Linux host in AWS gets an installation token of a GitHub App from `token_command` (below); a Linux host
+without the App can use a fine-grained token in a file, as a test host does until its role may sign with the App's
+key.
+
+### A fine-grained token
+
+A fine-grained personal access token, resource owner **your organization**, organization permission **Self-hosted
+runners: Read and write**, nothing else. The account that creates it must have admin access to the organization:
+GitHub refuses runner registration to anyone else, whatever the token's permissions. Keep the token on the host only.
 
 - Mac, in the login keychain (`token_command` in `mac.json` reads it):
 
@@ -183,8 +259,9 @@ registration to anyone else, whatever the token's permissions. Keep the token on
   }
   ```
 
-- Linux, as root, in a file only root can read (`token_file` in `ec2.json`). `read -s` doesn't echo the token, and the
-  file exists with its permissions before the token goes into it:
+- Linux, as root, in a file only root can read: the config then has `token_file`, `/etc/runnerd/github-token`, in
+  place of `ec2.json`'s `token_command`. `read -s` doesn't echo the token, and the file exists with its permissions
+  before the token goes into it:
 
   ```bash
   /usr/bin/install -d -m 0755 /etc/runnerd
@@ -195,6 +272,70 @@ registration to anyone else, whatever the token's permissions. Keep the token on
 
 runnerd reads the token every time it registers a runner, so a rotated token needs no restart: store the new one
 with the same commands.
+
+### A Linux host: the runner App's token
+
+On a Linux host in AWS, `token_command` asks for an installation token of a GitHub App, each time runnerd calls
+GitHub. GitHub's installation tokens expire after an hour, and runnerd keeps none. The host needs:
+
+- **A GitHub App installed in the organization**, with the organization permission **Self-hosted runners: Read and
+  write**, and nothing else.
+- **The App's private key in AWS KMS**, as a signing key that signs with `RSASSA_PKCS1_V1_5_SHA_256`: the key never
+  leaves KMS, and the App's JWT is signed there.
+- **An instance role with `kms:Sign` on that key**, with that algorithm only. The key's own policy must let the role
+  sign too. A job can't use the role: a slot can't reach the instance metadata service (see Security).
+
+  ```json
+  {
+    "Effect": "Allow",
+    "Action": "kms:Sign",
+    "Resource": "<the key's ARN>",
+    "Condition": {"StringEquals": {"kms:SigningAlgorithm": "RSASSA_PKCS1_V1_5_SHA_256"}}
+  }
+  ```
+
+- **infrahouse-toolkit 2.75.0 or later on the host**, from InfraHouse's release repository, with the repository's key
+  checked by its fingerprint before apt trusts it (Setup: Linux, step 5). Its `/usr/local/bin/ih-github
+  runner-app-token` prints the token on its standard output and nothing else. On a failure it prints one line on its
+  standard error and exits 1, or 2 for a wrong input.
+
+`ec2.json`'s `token_command` runs it:
+
+```json
+"token_command": [
+  "/usr/local/bin/ih-github",
+  "runner-app-token",
+  "--app-id",
+  "<github_app_id>",
+  "--kms-key-arn",
+  "<github_app_kms_key_arn>",
+  "--org",
+  "infrahouse"
+]
+```
+
+Put the App's ID in place of `<github_app_id>`, and the ARN of its key, or of the key's alias, in place of
+`<github_app_kms_key_arn>`: the region is the ARN's. `--org` is the config's `org`. On a host that
+terraform-aws-actions-runner's runnerd mode launches, the Puppet fact `runnerd` carries the three values,
+`github_app_id`, `github_app_kms_key_arn` and `github_org_name`, and the host's Puppet role writes them into the
+config.
+
+Check, as root on the host, that the command works and prints no token. The command's output goes to `wc` alone, and
+`pipefail` makes the line fail when the command does:
+
+```bash
+/bin/bash -o pipefail -c '/usr/local/bin/ih-github runner-app-token --app-id <github_app_id> \
+    --kms-key-arn <github_app_kms_key_arn> --org <org> | /usr/bin/wc -c' && echo works
+```
+
+It must print a number above 1, the length of one line of output, and `works`: the command exited 0. The token itself
+never shows, and its length varies: GitHub's installation tokens have no fixed length. If it prints a line of error,
+then 0, and no `works`, the role can't sign with the key, or the App isn't installed in the organization: the line
+says which.
+
+runnerd gives the command 60 s each time, and kills it past them. When the command fails or runs out of time, the log
+has its exit code and the end of its standard error, never its standard output, and the slot tries again a minute
+later: once the role may sign again, the runners register without a restart.
 
 ## Setup: Mac
 
@@ -448,14 +589,51 @@ root too.
    runnerd's unit does: if the rules don't load, neither starts, and no slot runs
    (`systemctl status runnerd-slot-rules.service` says why).
 
-5. Write the host's config, and store the token:
+5. Install infrahouse-toolkit, which gets the runner App's token (see GitHub token), from InfraHouse's release
+   repository, with the repository's key checked by its fingerprint before apt trusts it. The block stops at the first
+   command that fails, and at a key file that holds anything but the one key it names, before apt trusts it:
+
+   ```bash
+   /bin/bash -euo pipefail <<'EOF'
+   expected=F251F649638B680236DCF9BB8FF1CE88CA0D5F6D
+   key=$(/usr/bin/mktemp)
+   /usr/bin/curl --fail --silent --show-error --location --output "$key" \
+       https://release-noble.infrahouse.com/DEB-GPG-KEY-release-noble.infrahouse.com
+   listing=$(/usr/bin/gpg --batch --show-keys --with-colons "$key")
+   primaries=$(printf '%s\n' "$listing" | /usr/bin/awk -F: '$1 == "pub" {n++} END {print n + 0}')
+   fingerprint=$(printf '%s\n' "$listing" | /usr/bin/awk -F: '$1 == "fpr" {print $10; exit}')
+   if [ "$primaries" != 1 ] || [ "$fingerprint" != "$expected" ]; then
+       echo "the key has $primaries primary keys, the first $fingerprint; expected one, $expected" >&2
+       exit 1
+   fi
+   /usr/bin/install -d -m 0755 /etc/apt/keyrings
+   /usr/bin/gpg --dearmor < "$key" > /etc/apt/keyrings/infrahouse-release.gpg
+   /usr/bin/chmod 0644 /etc/apt/keyrings/infrahouse-release.gpg
+   /usr/bin/rm -f "$key"
+   printf '%s\n' 'Types: deb' 'URIs: https://release-noble.infrahouse.com/' 'Suites: noble' 'Components: main' \
+       'Signed-By: /etc/apt/keyrings/infrahouse-release.gpg' > /etc/apt/sources.list.d/infrahouse-release.sources
+   /usr/bin/apt-get update
+   /usr/bin/apt-get install -y infrahouse-toolkit
+   version=$(/usr/bin/dpkg-query --show --showformat '${Version}' infrahouse-toolkit)
+   /usr/bin/dpkg --compare-versions "$version" ge 2.75.0 || {
+       echo "infrahouse-toolkit $version: runnerd needs 2.75.0 or later" >&2
+       exit 1
+   }
+   EOF
+   ```
+
+   Then write the host's config:
 
    ```bash
    /usr/bin/install -m 0644 /root/runnerd/ec2.json /etc/runnerd/runnerd.json
    ```
 
    In `/etc/runnerd/runnerd.json`, set `org`, and set `host`, which names the slots and their runners: no two hosts
-   of the organization may share it. Then store the token (GitHub token, above).
+   of the organization may share it. In `token_command`, put the App's ID and its key's ARN in place of the
+   placeholders, and the organization after `--org`. Then check the command (GitHub token, above): it must print a
+   number and `works`. A host without the App stores a fine-grained token instead (GitHub token, above), and its
+   config has `token_file` in place of `token_command`. The config's `apt_repositories`, `packages` and
+   `prepull_images` are what the next step installs in the slots (see Slot contents).
 
 6. Build the slots (takes several minutes; they build in parallel):
 
@@ -509,7 +687,7 @@ root too.
 
 The two units and the loader name these paths, and nothing in them is filled in per host. An image can carry all of
 it, with the built slots (Multipass keeps them under `/var/snap/multipass/common/data/multipassd`), apart from the
-config and the token: `build` needs a config, but never reads the token.
+config and the token: `build` needs a config, but never reads the token or runs `token_command`.
 
 | In the repository | On the host | Mode |
 | --- | --- | --- |
@@ -522,6 +700,9 @@ config and the token: `build` needs a config, but never reads the token.
 | `linux/runnerd-slot-rules.service` | `/etc/systemd/system/runnerd-slot-rules.service` | 0644, enabled |
 | `linux/runnerd.service` | `/etc/systemd/system/runnerd.service` | 0644, enabled |
 | `ec2.json`, as the example | `/etc/runnerd/runnerd.json` | 0644 |
+| | `/usr/local/bin/ih-github`, a link the `infrahouse-toolkit` package (2.75.0 or later) installs | |
+| | `/etc/apt/keyrings/infrahouse-release.gpg`, the release repository's key, checked by its fingerprint | 0644 |
+| | `/etc/apt/sources.list.d/infrahouse-release.sources`, which names that key in `Signed-By` | 0644 |
 | | `/etc/runnerd/github-token`, while the config has `token_file` | 0600 |
 | | runnerd's log: the journal, unit `runnerd.service`, identifier `runnerd` | |
 
@@ -532,8 +713,14 @@ config and the token: `build` needs a config, but never reads the token.
   multipassd from starting when the rules don't load.
 - An image that carries a Multipass has to have passed the setup's step 7 with it: `runnerd-check-names` exited 0.
 - The config that `run` reads must name the slots that `build` built: the same `host` and `slots`. `cpus`, `memory`,
-  `disk`, `image` and `cloud_init` matter only when a slot is launched: at `build`, and for every job with
-  `reset: "relaunch"`.
+  `disk`, `image`, `cloud_init`, `apt_repositories`, `packages` and `prepull_images` matter only when a slot is
+  launched: at `build`, and for every job with `reset: "relaunch"`.
+- The slots' contents are in the built slots: `build` installs them, from the config it reads. So an image that
+  carries the built slots is built with the pool's config, its `apt_repositories`, `packages` and `prepull_images` as
+  the pool's hosts are to have them. With `reset: "snapshot"`, as in `ec2.json`, `run` doesn't apply them: a host
+  serves its slots as they were built, whatever contents its own config names. With `reset: "relaunch"`, every launch
+  installs the contents of the config `run` read.
+- `ih-github` is the host's, to get the token; a slot never has the token, or anything that gets one.
 
 ## Operating
 
@@ -561,11 +748,13 @@ config and the token: `build` needs a config, but never reads the token.
   exits 0, and once `systemctl show snap.multipass.multipassd.service --property Requires` still lists
   `runnerd-slot-rules.service` (`systemctl reenable runnerd-slot-rules.service` puts it back if not).
 - Rebuild the slots (`build --force`, with runnerd stopped) when GitHub releases a new runner (bump the version and
-  both SHA-256s in `base.yaml` first), and once a month for Ubuntu's security updates. Between rebuilds every job
+  both SHA-256s in `base.yaml` first), when the config's contents change, and once a month for Ubuntu's security
+  updates. Between rebuilds every job
   boots the same snapshot, so its packages get no newer. A runner that is behind updates itself at the start of every
   job, which costs time. Upgrading runnerd itself is below.
-- `reset: "relaunch"` in the config deletes and relaunches a slot from `base.yaml` for every job, instead of restoring
-  the snapshot. It's slower (minutes per job). Use it only if the host's Multipass can't snapshot.
+- `reset: "relaunch"` in the config deletes and relaunches a slot from `base.yaml`, and installs the config's contents
+  in it, for every job, instead of restoring the snapshot. It's slower (minutes per job). Use it only if the host's
+  Multipass can't snapshot.
 - `runnerd.py destroy --config <host>.json` deletes the slots.
 
 What runnerd does on its own, and logs:
@@ -611,14 +800,21 @@ What runnerd does on its own, and logs:
 - On Linux, `build` gives each slot's launch, cloud-init and ready check 480 s in all. On EC2, one launch in 24 hung
   with the host idle, and building that slot again alone worked. So a slot whose launch hangs past the 480 s is
   looked into in the log (`multipass list` and `info`, its qemu process, what multipassd's journal says about it,
-  cloud-init's status if the slot answers), deleted, and built again once the other slots are done, with 360 s. If
-  it hangs again, `build` deletes it, names it, and exits 1. Every other wait of a build on Linux is bounded too (a
-  `multipass list` 30 s, a stop or a snapshot 90 s, a delete 120 s), so that `build` ends within 25 minutes of its
-  start, whatever hangs. Only a hang is tried again: a launch that fails (a cloud-init error, no ready marker, a wrong
-  fingerprint on Docker's key) fails the build as before, and the log has its cause. If the delete fails or takes
-  over 120 s, the log says the slot may be left half-deleted: delete it (`/snap/bin/multipass delete --purge <slot>`)
-  before the next `build`, which takes a slot that exists for built. On the Mac and Windows, a launch still gets 30
-  minutes, every other command the time it had, and a hang fails the build.
+  cloud-init's status if the slot answers), deleted, and launched again, with 360 s, once the other slots have
+  launched and before any of them installs the config's contents: nothing else launches or installs meanwhile. If it
+  hangs again, `build` deletes it, names it, and exits 1 at once: the slots that have launched are deleted unbuilt
+  rather than finished, and the next `build` builds them. Otherwise every slot that has launched installs the
+  contents, with 600 s of their own (see Slot contents), and is stopped and snapshotted. Every other wait of a build on
+  Linux is bounded too (a `multipass list` 30 s, a stop or a snapshot 90 s, a delete 120 s), whatever hangs. A slot
+  that hangs twice is named within 1260 s (21 minutes) of the start, and `build` exits 1 within 1470 s (under 25
+  minutes), whatever the other slots' launches do. With no hang, `build` ends within 1440 s (24 minutes); when a slot's
+  second launch works, within 2040 s (34 minutes), the most a build takes. Only a hang is tried again: a launch that
+  fails (a cloud-init error, no ready marker, a wrong fingerprint on Docker's key) fails the build as before, and so do
+  contents that fail or run out of their time; the other slots are built all the same, and the log has the cause. If
+  the delete fails or takes over 120 s, the log says the slot may be left half-deleted: delete it
+  (`/snap/bin/multipass delete --purge <slot>`) before the next `build`, which takes a slot that exists for built. On
+  the Mac and Windows, a launch and the contents still get 30 minutes each, every other command the time it had, and a
+  hang fails the build.
 - If a slot stops on an error runnerd can't retry, `run` drains the other slots and exits 1, with the traceback in
   the log; launchd, the scheduled task or systemd starts it again.
 
@@ -657,9 +853,15 @@ folders. The steps below are for a Mac and for Windows. A Linux host's are at th
    | --- | --- |
    | `base.yaml` | Rebuild the slots (step 4). |
    | `mac.json` or `windows.json`, which you edited | Keep your settings (step 3). |
+   | `apt_repositories`, `packages` or `prepull_images` in your config | Rebuild the slots (step 4). |
    | `com.infrahouse.runnerd.plist` or `runnerd-task.xml` | Install it again (step 6 of the setup) after step 4. |
 
    Anything else, `runnerd.py` included, needs only steps 2, 3 and 5.
+
+   `base.yaml` used to pre-pull `postgres:18`; the config's `prepull_images` does now, and `mac.json` and
+   `windows.json` name it. A host whose config doesn't name `postgres:18` (one that keeps its own config without the
+   new key, say) loses it at its next `build --force`; with `reset: "relaunch"`, at the next launch once runnerd starts
+   again (step 5), with no rebuild. Add `"prepull_images": ["postgres:18"]` to keep it.
 
 2. Stop runnerd.
 
@@ -745,8 +947,8 @@ folders. The steps below are for a Mac and for Windows. A Linux host's are at th
    keep your settings and the new ones, then `git reset -q` and `git stash drop`. `git pull --autostash` is no
    shortcut here: when it conflicts, it leaves the markers in the config and exits 0 all the same.
 
-4. If `base.yaml` changed, rebuild the slots. On Windows, the block reads the path of the Python that runs runnerd
-   from the scheduled task (setup step 6), and builds with it:
+4. If `base.yaml` or your config's contents changed, rebuild the slots. On Windows, the block reads the path of the
+   Python that runs runnerd from the scheduled task (setup step 6), and builds with it:
 
    ```bash
    /usr/bin/python3 "$HOME/runnerd/runnerd.py" build --force --config "$HOME/runnerd/mac.json"
@@ -824,6 +1026,13 @@ config is `/etc/runnerd/runnerd.json`, outside the clone, so the pull never touc
 | `linux/runnerd-check-names` | Nothing: it runs from the clone. |
 | `base.yaml` | Rebuild the slots (below). |
 | `ec2.json` | Compare it with `/etc/runnerd/runnerd.json`, and take over what you need. |
+| `apt_repositories`, `packages` or `prepull_images` in `/etc/runnerd/runnerd.json` | Rebuild the slots (below). |
+
+A host whose config doesn't name `postgres:18` in `prepull_images` loses it at its next `build --force`, or, with
+`reset: "relaunch"`, at the next launch once runnerd starts again: `base.yaml` used to pre-pull it, and doesn't any
+more. `ec2.json` names no image. To move a host from `token_file` to the runner
+App's token, install infrahouse-toolkit and set `token_command` as Setup: Linux's step 5 does, and check it, before
+`token_file` goes.
 
 To install the files in `linux/` again, run step 4's `install` commands, then these. `reenable` links the units as
 their files now say, and starts or stops nothing. The loader replaces each table in one transaction, so the slots are
@@ -864,7 +1073,9 @@ make test
 The tests stand in for multipass, nft and GitHub: none of them starts a VM, loads a firewall rule or calls GitHub.
 The ones in `tests/test_runner_script.py` run the slots' runner script, so they need a POSIX host (bash, `/bin/bash`
 and `pgrep`): on Windows they're skipped, and so are the ones in `tests/test_linux_host.py` that run the Linux host's
-loader and names check, with an nft, a bridge and a multipass that touch nothing. One test asks a real `nft` to check
+loader and names check, with an nft, a bridge and a multipass that touch nothing, and those in
+`tests/test_slot_contents_script.py`, which run the slots' contents script with stand-ins for `curl`, `gpg`,
+`apt-get` and `docker`. One test asks a real `nft` to check
 the rules files (`nft -c -f`, which loads nothing either): it runs only on Linux, as root, where `nft` is installed.
 `make` alone lists the targets.
 
@@ -872,9 +1083,9 @@ the rules files (`nft -c -f`, which loads nothing either): it runs only on Linux
 
 | File | What |
 | --- | --- |
-| `runnerd.py` | The host side: build, run, status, destroy. Python 3.9+, standard library only. |
-| `base.yaml` | cloud-init for a slot. |
-| `mac.json`, `windows.json`, `ec2.json` | Example host settings. |
+| `runnerd.py` | The host side: build, run, status, destroy; the slots' scripts. Python 3.9+, standard library only. |
+| `base.yaml` | cloud-init for a slot: what every pool's slots have. |
+| `mac.json`, `windows.json`, `ec2.json` | Example host settings, each pool's slot contents among them. |
 | `com.infrahouse.runnerd.plist` | The Mac's LaunchAgent (a template). |
 | `runnerd-task.xml` | The Windows scheduled task (a template). |
 | `linux/slots.nft` | A Linux host's firewall rules for the slots: through the host, and to it. |

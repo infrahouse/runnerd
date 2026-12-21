@@ -1,13 +1,15 @@
 #!/usr/bin/env python3
 """runnerd: ephemeral GitHub Actions runners in Multipass VMs, on a workstation or a Linux host.
 
-Each slot is an Ubuntu 24.04 VM built once from base.yaml and snapshotted, stopped, as "clean". For every job, runnerd
-restores the slot to that snapshot, boots it, asks GitHub for a just-in-time (JIT) registration, and starts the runner
-in the slot with it. The runner takes one job and exits, GitHub drops the registration, and the slot is restored again:
-nothing a job leaves behind reaches the next one.
+Each slot is an Ubuntu 24.04 VM built once from base.yaml, with what the config adds (packages, apt repositories and
+images to pre-pull), and snapshotted, stopped, as "clean". For every job, runnerd restores the slot to that snapshot,
+boots it, asks GitHub for a just-in-time (JIT) registration, and starts the runner in the slot with it. The runner takes
+one job and exits, GitHub drops the registration, and the slot is restored again: nothing a job leaves behind reaches
+the next one.
 
 Commands:
-  build    create the slots from base.yaml and snapshot them (once, and after changing base.yaml: --force)
+  build    create the slots from base.yaml and the config's contents, and snapshot them (once, and after changing
+           either: --force)
   run      keep every slot serving jobs until stopped
   status   show the slots
   destroy  delete the slots
@@ -37,7 +39,7 @@ import urllib.error
 import urllib.request
 import uuid
 from types import FrameType, TracebackType
-from typing import Callable, Dict, Iterator, List, NamedTuple, Optional, Set, Tuple, Type
+from typing import IO, Callable, Dict, Iterable, Iterator, List, NamedTuple, Optional, Set, Tuple, Type
 
 API_URL = "https://api.github.com"
 SNAPSHOT = "clean"
@@ -107,6 +109,412 @@ case "${1:-}" in
         ;;
 esac
 """
+# A pool's slot contents (see SlotContents): the forms their values take. Config checks each value when it loads, and
+# SLOT_CONTENTS_SCRIPT again in the slot, with copies of these patterns that the tests hold the same. None of them lets
+# in whitespace, a quote, ;, $, a backtick, a parenthesis or a leading -: a value can't be read as more than itself.
+# A Debian package's name, as Debian's policy has it (5.6.1), and not ending in -, which apt-get install reads as a
+# package to remove. The slot's script also checks that apt knows a package of that exact name before it installs any.
+CONTENTS_PACKAGE = re.compile(r"[a-z0-9][a-z0-9+.-]*[a-z0-9+.]")
+# An image docker pull takes: [registry[:port]/]path[:tag][@sha256:digest], as Docker's reference grammar has it.
+CONTENTS_IMAGE = re.compile(
+    r"(?:[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?)*(?::[0-9]+)?/)?"
+    r"[a-z0-9]+(?:(?:[._]|__|-+)[a-z0-9]+)*(?:/[a-z0-9]+(?:(?:[._]|__|-+)[a-z0-9]+)*)*"
+    r"(?::[A-Za-z0-9_][A-Za-z0-9_.-]{0,127})?(?:@sha256:[0-9a-f]{64})?"
+)
+CONTENTS_IMAGE_LENGTH = 255
+# A repository's URL and its key's: https, a host, a port if need be, and a path. No user, query or fragment.
+CONTENTS_URL = re.compile(r"https://[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?(?::[0-9]{1,5})?(?:/[A-Za-z0-9._~+/-]*)?")
+# A repository's suite, and each of its components.
+CONTENTS_WORD = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
+# A repository's name, which names its keyring and its source in the slot: runnerd-<name>.gpg, runnerd-<name>.sources.
+CONTENTS_NAME = re.compile(r"[a-z0-9][a-z0-9-]{0,62}")
+# A key's full fingerprint: 40 hex digits (an OpenPGP v4 key), or 64 (v5 and v6), in uppercase.
+CONTENTS_FINGERPRINT = re.compile(r"[0-9A-F]{40}|[0-9A-F]{64}")
+# Where runnerd puts a pool's contents in a slot, as a JSON document, and the script that installs them.
+CONTENTS_PATH = "/tmp/runnerd-slot-contents.json"
+CONTENTS_SCRIPT_PATH = "/tmp/runnerd-slot-contents.py"
+# The script that installs a pool's contents in a slot, as root, run by SlotContents.install.
+SLOT_CONTENTS_SCRIPT = r'''#!/usr/bin/python3
+"""
+runnerd's slot contents: adds a pool's apt repositories, packages and images to a slot, as root (see SlotContents in
+runnerd.py). runnerd sends this script and the contents, a JSON document, with multipass transfer, and runs it once
+base.yaml's setup has finished in the slot, before the slot is stopped and snapshotted:
+
+    sudo python3 -I /tmp/runnerd-slot-contents.py /tmp/runnerd-slot-contents.json
+
+Every value is data. Each is checked here again, against the form runnerd checked when the config loaded, and reaches
+a program only as an argument of its own, never through a shell. The one place a value is written as text is a
+repository's deb822 source, once the check has shown that it holds no whitespace: it can't add a field, a source or a
+key there.
+
+A repository's key is trusted only by its fingerprint: the file at the key's URL must hold one primary key, whose
+fingerprint is the config's. That key alone goes into the repository's own keyring, which the repository's source, and
+nothing else, names in Signed-By.
+
+Progress goes to standard output. On a failure, the last line on standard error says what failed, and the exit code is
+1; on success, the script removes itself and the document.
+"""
+
+import json
+import os
+import re
+import subprocess
+import sys
+import tempfile
+from typing import Dict, List, Optional
+
+KEYRINGS = "/etc/apt/keyrings"
+SOURCES = "/etc/apt/sources.list.d"
+# The forms runnerd checks when the config loads (CONTENTS_* in runnerd.py): the tests hold the two the same.
+PACKAGE = re.compile(r"[a-z0-9][a-z0-9+.-]*[a-z0-9+.]")
+IMAGE = re.compile(
+    r"(?:[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?)*(?::[0-9]+)?/)?"
+    r"[a-z0-9]+(?:(?:[._]|__|-+)[a-z0-9]+)*(?:/[a-z0-9]+(?:(?:[._]|__|-+)[a-z0-9]+)*)*"
+    r"(?::[A-Za-z0-9_][A-Za-z0-9_.-]{0,127})?(?:@sha256:[0-9a-f]{64})?"
+)
+IMAGE_LENGTH = 255
+URL = re.compile(r"https://[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?(?::[0-9]{1,5})?(?:/[A-Za-z0-9._~+/-]*)?")
+WORD = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
+NAME = re.compile(r"[a-z0-9][a-z0-9-]{0,62}")
+FINGERPRINT = re.compile(r"[0-9A-F]{40}|[0-9A-F]{64}")
+REPOSITORY_KEYS = {"name", "url", "suite", "components", "key_url", "key_fingerprint"}
+# apt waits this long for a lock another apt holds (unattended-upgrades, soon after a boot) instead of failing at once.
+APT_LOCK = "DPkg::Lock::Timeout=300"
+# How many lines of a failed program's output its error carries: apt's errors (E:, Err:) if it says any.
+CAUSE_LINES = 3
+# How much of a URL, of a list of packages, or of a line of a program's output an error carries.
+CONTEXT_CHARACTERS = 200
+
+
+class ContentsError(Exception):
+    """What failed, in one line: the item and its cause first, then where it came from."""
+
+
+class Deb822:
+    """
+    One apt source in deb822 form, written field by field. A field's name is a word, and each of its values one token
+    of printable characters: this checks both itself, whatever checked the values before, so that no value can end its
+    field, add a field, or start another source.
+    """
+
+    FIELD = re.compile(r"[A-Z][A-Za-z-]*")
+    TOKEN = re.compile(r"[!-~]+")
+
+    def __init__(self) -> None:
+        self.lines: List[str] = []
+
+    def field(self, name: str, *values: object) -> "Deb822":
+        """
+        :param name: the field, such as URIs.
+        :param values: its values, one token each; written apart by a space.
+        :return: the source, to add the next field to.
+        :raises ContentsError: when the name isn't a word, a value isn't one token, or there is no value.
+        """
+        if not isinstance(name, str) or not self.FIELD.fullmatch(name):
+            raise ContentsError(f"a source's field name {name!r} isn't a word")
+        if not values:
+            raise ContentsError(f"a source's {name} has no value")
+        for value in values:
+            if not isinstance(value, str) or not self.TOKEN.fullmatch(value):
+                raise ContentsError(f"a source's {name} holds {value!r}, not one token of printable characters")
+        self.lines.append(f"{name}: {' '.join(values)}\n")
+        return self
+
+    def text(self) -> str:
+        """
+        :return: the source, a line per field.
+        """
+        return "".join(self.lines)
+
+
+class Contents:
+    """The pool's contents, checked, and how they go into the slot."""
+
+    def __init__(self, document: object) -> None:
+        """
+        :param document: the contents, as runnerd sent them.
+        :raises ContentsError: when the document or a value in it isn't of the form runnerd takes.
+        """
+        if not isinstance(document, dict) or not set(document) <= {"apt_repositories", "packages", "prepull_images"}:
+            raise ContentsError("the contents aren't an object of apt_repositories, packages and prepull_images")
+        self.repositories: List[Dict[str, object]] = self._list(document, "apt_repositories", dict)
+        self.packages: List[str] = self._list(document, "packages", str)
+        self.images: List[str] = self._list(document, "prepull_images", str)
+        for package in self.packages:
+            self._check("package", package, PACKAGE)
+        for image in self.images:
+            self._check("image", image, IMAGE, IMAGE_LENGTH)
+        names = set()
+        for repository in self.repositories:
+            if set(repository) != REPOSITORY_KEYS:
+                raise ContentsError(f"a repository has keys {sorted(repository)}, not {sorted(REPOSITORY_KEYS)}")
+            self._check("repository name", repository["name"], NAME)
+            self._check("url", repository["url"], URL)
+            self._check("key_url", repository["key_url"], URL)
+            self._check("suite", repository["suite"], WORD)
+            components = repository["components"]
+            if not isinstance(components, list) or not components:
+                raise ContentsError(f"repository {repository['name']}: components {components!r} isn't a list of any")
+            for component in components:
+                self._check("component", component, WORD)
+            self._check("key_fingerprint", repository["key_fingerprint"], FINGERPRINT)
+            if repository["name"] in names:
+                raise ContentsError(f"two repositories named {repository['name']}")
+            names.add(repository["name"])
+
+    def install(self) -> None:
+        """
+        Adds the repositories, updates apt's lists, checks that apt knows each package by its exact name and installs
+        them, then pulls the images, in that order.
+
+        :raises ContentsError: at the first step that fails, saying what failed.
+        """
+        for repository in self.repositories:
+            self._add(repository)
+        if self.repositories or self.packages:
+            self._update()
+        if self.packages:
+            self._check_names()
+            packages = f" (packages: {self._bounded(', '.join(self.packages))})"
+            argv = ["apt-get", "-o", APT_LOCK, "install", "-y", "--", *self.packages]
+            self._run(argv, "apt-get install failed", packages)
+            print(f"installed {len(self.packages)} packages: {', '.join(self.packages)}")
+        for image in self.images:
+            self._run(["docker", "pull", "--quiet", "--", image], f"image {image} didn't pull")
+            print(f"pulled {image}")
+
+    def _add(self, repository: Dict[str, object]) -> None:
+        """
+        Downloads the repository's key, checks it, and only then writes the key into the repository's own keyring and
+        the repository's source, which names that keyring in Signed-By.
+
+        :param repository: the repository, checked.
+        :raises ContentsError: when the key doesn't download, gpg can't read it, it isn't the one key the config's
+            fingerprint names, or the source can't be written as one.
+        """
+        name, key_url, fingerprint = repository["name"], str(repository["key_url"]), repository["key_fingerprint"]
+        origin = f" (from {self._bounded(key_url)})"
+        with tempfile.TemporaryDirectory() as scratch:
+            key, home = os.path.join(scratch, "key"), os.path.join(scratch, "gnupg")
+            os.mkdir(home, 0o700)
+            curl = ["curl", "--fail", "--silent", "--show-error", "--location", "--retry", "3"]
+            argv = [*curl, "--proto", "=https", "--proto-redir", "=https", "--output", key, key_url]
+            self._run(argv, f"repository {name}: its key didn't download", origin)
+            gpg = ["gpg", "--batch", "--no-tty", "--homedir", home]
+            what = f"repository {name}: gpg can't read its key"
+            listing = self._run([*gpg, "--with-colons", "--show-keys", key], what)
+            found = self._primaries(listing)
+            if found != [fingerprint]:
+                shown = ", ".join(found[:3]) + (f" and {len(found) - 3} more" if len(found) > 3 else "")
+                raise ContentsError(
+                    f"repository {name}: its key has fingerprint {shown or 'none'}, not {fingerprint} as the config "
+                    f"says{origin}"
+                )
+            self._run([*gpg, "--import", key], f"repository {name}: gpg can't import its key {fingerprint}")
+            exported = self._run([*gpg, "--export", fingerprint], f"repository {name}: gpg can't export its key")
+        if not exported:
+            raise ContentsError(f"repository {name}: gpg exported nothing for its key {fingerprint}")
+        keyring = f"{KEYRINGS}/runnerd-{name}.gpg"
+        source = (
+            Deb822()
+            .field("Types", "deb")
+            .field("URIs", repository["url"])
+            .field("Suites", repository["suite"])
+            .field("Components", *repository["components"])
+            .field("Signed-By", keyring)
+            .text()
+        )
+        os.makedirs(KEYRINGS, 0o755, exist_ok=True)
+        self._write(keyring, exported)
+        path = f"{SOURCES}/runnerd-{name}.sources"
+        self._write(path, source.encode())
+        print(f"repository {name}: key {fingerprint} checked, in {keyring}; source {path}")
+
+    @staticmethod
+    def _bounded(text: str) -> str:
+        """
+        :param text: context for an error: a URL, a list.
+        :return: the text, cut to CONTEXT_CHARACTERS.
+        """
+        return text if len(text) <= CONTEXT_CHARACTERS else text[:CONTEXT_CHARACTERS] + "..."
+
+    @classmethod
+    def _cause(cls, result: subprocess.CompletedProcess) -> str:
+        """
+        :param result: a program that failed.
+        :return: why, for an error: its first CAUSE_LINES reasons (see _reasons), each cut to CONTEXT_CHARACTERS, on one
+            line.
+        """
+        return " | ".join(line[:CONTEXT_CHARACTERS] for line in cls._reasons(result)[:CAUSE_LINES]) or "it said nothing"
+
+    @staticmethod
+    def _check(what: str, value: object, form: "re.Pattern", length: Optional[int] = None) -> None:
+        """
+        :param what: what the value is, for the error.
+        :param value: the value.
+        :param form: its form.
+        :param length: its longest length, if any.
+        :raises ContentsError: when the value isn't a string of that form.
+        """
+        if not isinstance(value, str) or not form.fullmatch(value) or (length is not None and len(value) > length):
+            raise ContentsError(f"{what} {value!r} isn't of the form runnerd takes")
+
+    def _check_names(self) -> None:
+        """
+        Checks that apt knows a package by each name, exactly. Given a name it doesn't know, apt-get install reads it as
+        a pattern (libzstd. selects libzstd1), or, ending in + or -, as a package to install or to remove.
+
+        :raises ContentsError: naming the first package that apt doesn't know, and the others.
+        """
+        listed = self._run(["apt-cache", "pkgnames"], "apt-cache can't list the packages apt knows")
+        known = set(listed.decode("utf-8", errors="replace").split())
+        unknown = [package for package in self.packages if package not in known]
+        if unknown:
+            more = f", nor {self._bounded(', '.join(unknown[1:]))}" if unknown[1:] else ""
+            raise ContentsError(f"package {unknown[0]}: apt knows no package of that exact name{more}")
+
+    @staticmethod
+    def _execute(argv: List[str], what: str, context: str = "") -> subprocess.CompletedProcess:
+        """
+        :param argv: a program, by name (sudo's PATH finds it), and its arguments.
+        :param what: what is done, for the error.
+        :param context: where the item comes from, for the error.
+        :return: the finished program, its output as bytes, whatever its exit code.
+        :raises ContentsError: when the program can't start.
+        """
+        environment = dict(os.environ, DEBIAN_FRONTEND="noninteractive")
+        try:
+            return subprocess.run(argv, stdin=subprocess.DEVNULL, capture_output=True, env=environment, check=False)
+        except OSError as error:
+            raise ContentsError(f"{what}: could not run {argv[0]}: {error.strerror or error}{context}") from None
+
+    @staticmethod
+    def _list(document: Dict[str, object], key: str, kind: type) -> list:
+        """
+        :param document: the contents.
+        :param key: one of their keys.
+        :param kind: the type of its items.
+        :return: its list, empty when the key is left out.
+        :raises ContentsError: when it isn't a list of that type.
+        """
+        value = document.get(key, [])
+        if not isinstance(value, list) or not all(isinstance(item, kind) for item in value):
+            raise ContentsError(f"{key} isn't a list of {kind.__name__}")
+        return value
+
+    @staticmethod
+    def _primaries(listing: bytes) -> List[str]:
+        """
+        :param listing: what gpg --with-colons --show-keys printed for a key file.
+        :return: the fingerprint of each primary key in it, in order: the fpr record after each pub.
+        """
+        found, after = [], None
+        for line in listing.decode("utf-8", errors="replace").splitlines():
+            fields = line.split(":")
+            if fields[0] in ("pub", "sub", "sec", "ssb"):
+                after = fields[0]
+            elif fields[0] == "fpr" and len(fields) > 9:
+                if after == "pub":
+                    found.append(fields[9].upper())
+                after = None
+        return found
+
+    @staticmethod
+    def _reasons(result: subprocess.CompletedProcess) -> List[str]:
+        """
+        :param result: a program that failed.
+        :return: the lines that say why, whole: its errors as apt marks them (Err:, E:), or else its warnings (W:), or
+            else its last CAUSE_LINES lines.
+        """
+        lines = [
+            line.strip()
+            for output in (result.stdout, result.stderr)
+            for line in output.decode("utf-8", errors="replace").splitlines()
+            if line.strip()
+        ]
+        errors = [line for line in lines if line.startswith(("Err:", "E:"))]
+        warnings = [line for line in lines if line.startswith("W:")]
+        return errors or warnings or lines[-CAUSE_LINES:]
+
+    @classmethod
+    def _run(cls, argv: List[str], what: str, context: str = "") -> bytes:
+        """
+        :param argv: a program, by name, and its arguments.
+        :param what: what is done, for the error.
+        :param context: where the item comes from, for the error: after the cause.
+        :return: the program's standard output.
+        :raises ContentsError: when the program can't start or exits non-zero: what failed, the exit code and the
+            program's errors, then the context.
+        """
+        result = cls._execute(argv, what, context)
+        if result.returncode != 0:
+            raise ContentsError(f"{what}: {argv[0]} exited {result.returncode}: {cls._cause(result)}{context}")
+        return result.stdout
+
+    def _update(self) -> None:
+        """
+        Updates apt's lists. Any source that doesn't answer fails it (--error-on=any): apt itself would only warn.
+
+        :raises ContentsError: when the update fails, naming the repositories whose URLs apt's errors name.
+        """
+        result = self._execute(["apt-get", "-o", APT_LOCK, "update", "--error-on=any"], "apt-get update failed")
+        if result.returncode != 0:
+            cause = self._cause(result)
+            # In apt's whole error lines, not in the cause cut for the error: a long URL can end past the cut. A URL is
+            # the repository's when its suite (" noble") or its dists/ follows it: a URL that only begins another isn't.
+            reasons = self._reasons(result)
+            failed = [
+                repository
+                for repository in self.repositories
+                if any(
+                    re.search(re.escape(str(repository["url"]).rstrip("/")) + r"(?:/dists/|/? )", line)
+                    for line in reasons
+                )
+            ]
+            what = "apt-get update failed"
+            context = ""
+            if failed:
+                what += f" for repository {', '.join(str(repository['name']) for repository in failed)}"
+                context = f" ({self._bounded(', '.join(str(repository['url']) for repository in failed))})"
+            raise ContentsError(f"{what}: apt-get exited {result.returncode}: {cause}{context}")
+        print("apt's lists are up to date")
+
+    @staticmethod
+    def _write(path: str, data: bytes) -> None:
+        """
+        Writes a file that anyone may read, as apt's keyrings and sources are.
+
+        :param path: the file.
+        :param data: what it holds.
+        """
+        with open(path, "wb") as written:
+            written.write(data)
+        os.chmod(path, 0o644)
+
+
+def main() -> int:
+    """
+    :return: 0 once the contents are in; 1 when they failed, with what failed as the last line on standard error.
+    """
+    if len(sys.argv) != 2:
+        print("usage: runnerd-slot-contents.py <contents.json>", file=sys.stderr)
+        return 2
+    try:
+        with open(sys.argv[1], encoding="utf-8") as document:
+            contents = Contents(json.load(document))
+        contents.install()
+    except (OSError, ValueError, ContentsError) as error:
+        print(f"runnerd-slot-contents: {error}", file=sys.stderr)
+        return 1
+    for path in (sys.argv[1], sys.argv[0]):
+        os.remove(path)
+    print("runnerd-slot-contents: the pool's contents are in")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
+'''
 # On a Mac that serves only on AC power: how often the power source is checked (Pool.watch_power, Slot.park).
 POWER_POLL_SECONDS = 30
 # While serving, run checks this often whether a slot has crashed.
@@ -123,17 +531,28 @@ LAUNCH_TIMEOUT_SECONDS = 1800
 # once. multipass launch gets 450 s of it (see LAUNCH_REPORT_SECONDS): 85 s more than the slowest of those builds took
 # in all, room for 2 or 3 more slots at once.
 LAUNCH_BUDGET_SECONDS = 480
-# Linux, build: the slots whose launch hung are launched again with this budget, once the other slots are done: alone,
-# or with the few that hung with them. 3 slots at once were built in 260 to 275 s in all; multipass launch gets 330 s.
+# Linux, build: the slots whose launch hung are launched again with this budget, once the other slots have launched and
+# before any of them installs the pool's contents: alone, or with the few that hung with them, while no other slot
+# launches or installs anything. 3 slots at once were built in 260 to 275 s in all; multipass launch gets 330 s.
 RETRY_BUDGET_SECONDS = 360
-# Linux, build: the other waits of a slot's build, bounded so that a slot that hangs twice fails within 25 minutes (see
-# Build): the multipass list before a slot's first launch, the stop, and the snapshot. On EC2 a slot's whole build took
-# 365 s at most, the launch (apt, Docker, the runner, the images) most of it. There is no list before the stop: a
-# list asks every running instance for its addresses, so beside a slot whose launch hangs it waits on that slot, and
-# the lists of the slots that launched together queue behind it and each other.
+# Linux, build: the other waits of a slot's build, bounded so that a slot that hangs twice fails the build within 25
+# minutes (see Build): the multipass list before a slot's first launch, the stop, and the snapshot. On EC2 a slot's
+# whole build took 365 s at most, the launch (apt, Docker, the runner, an image) most of it. There is no list before
+# the stop: a list asks every running instance for its addresses, so beside a slot whose launch hangs it waits on that
+# slot, and the lists of the slots that launched together queue behind it and each other.
 BUILD_LIST_SECONDS = 30
 BUILD_STOP_SECONDS = 90
 BUILD_SNAPSHOT_SECONDS = 90
+# Linux, build: a slot's contents (see SlotContents) get this long, their two transfers and their install together, on
+# top of the launch's budget: slow contents fail the slot, and are never taken for a hung launch (see Build). apt's
+# numbers for ec2.json's contents on top of base.yaml's packages: 313 packages, 365 MB to download, 1279 MB installed
+# (Ubuntu 24.04, amd64, 2026-12-21). A whole slot's build, with base.yaml's apt, Docker, the runner and an image, took
+# 260 to 365 s on EC2 on 2026-12-11. 600 s is over twice that: room for a slower mirror, or more slots at once.
+CONTENTS_SECONDS = 600
+# ... of which a transfer, of the contents' document or of their script, gets this much at most.
+CONTENTS_TRANSFER_SECONDS = 30
+# How much of the script's last line, which says what failed, the error carries.
+CONTENTS_CAUSE_LENGTH = 1000
 # multipass stop and snapshot, where nothing says otherwise: Mac and Windows, and run.
 STOP_TIMEOUT_SECONDS = 300
 SNAPSHOT_TIMEOUT_SECONDS = 600
@@ -166,6 +585,30 @@ RECOVER_POLL_SECONDS = 10
 # Windows, at startup: how long multipassd gets to answer one multipass list before runnerd recovers it at once (see
 # Multipass.recover_if_not_answering).
 STARTUP_CHECK_SECONDS = 60
+# token_command gets this long (see Config.token); past it, it's killed, and the slot retries, as for any GitHubError.
+# ih-github runner-app-token signs in KMS and asks GitHub for the token: a second or two. 60 s leaves room for a slow
+# start, or a call that's retried once, and is no more than a failed call costs a slot: it retries in RETRY_SECONDS.
+TOKEN_COMMAND_SECONDS = 60
+# How much of a failed token command's standard error the error carries, from its end: ih-github prints one line.
+TOKEN_STDERR_CHARACTERS = 500
+# A token: printable ASCII, no whitespace. Anything more (a second line, say) would go into a request's header, and
+# http.client's error for a header it can't send repeats the header.
+TOKEN_FORM = re.compile(r"[!-~]+")
+# Once a token command has exited, or been killed after TOKEN_COMMAND_SECONDS: how long runnerd waits, at most, for
+# the rest of its output and for a killed one to end (see TokenCommand).
+TOKEN_KILL_SECONDS = 5
+# What a credential looks like, for Redaction, wherever it starts, after a letter or an underscore too: GitHub's tokens
+# (ghp_, gho_, ghu_, ghs_, ghr_ and github_pat_ with all that follows of base64url and dots, a stateless installation
+# token's ghs_<id>_<header>.<payload>.<signature> among them; an installation token's older v1. form), a JWT such as a
+# GitHub App's, and whatever follows Bearer.
+CREDENTIAL_FORMS = re.compile(
+    r"(?:gh[pousr]_|github_pat_)[A-Za-z0-9_.-]{16,}"
+    r"|v1\.[0-9a-f]{40}"
+    r"|eyJ[A-Za-z0-9_-]*\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]*"
+    r"|(?i:bearer)\s+[!-~]+"
+)
+# How much of GitHub's answer to a failed request an error carries.
+GITHUB_DETAIL_CHARACTERS = 500
 POWERSHELL = r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe"
 # Linux: nft, which lists the kernel's ruleset for SlotRules, and the seconds it gets.
 NFT = "/usr/sbin/nft"
@@ -190,6 +633,14 @@ class MultipassTimeout(MultipassError):
     """
     A multipass command didn't finish in its time: runnerd killed it, or multipass gave up at its own --timeout. In a
     launch, that is a hang, which build on Linux takes for one (see Build).
+    """
+
+
+class SlotContentsError(MultipassError):
+    """
+    A pool's contents (see SlotContents) failed in a slot, or ran out of their time. Never a hang: build doesn't retry
+    it, and the slot's build fails. The message says what failed. With reset: "relaunch", the slot retries, as for any
+    MultipassError.
     """
 
 
@@ -226,6 +677,402 @@ def parse_dynamic_memory(raw: dict) -> dict:
     return {"minimum": minimum, "startup": startup, "maximum": maximum, "buffer": buffer}
 
 
+class AptRepository(NamedTuple):
+    """One of a pool's apt repositories, as the config names it (see SlotContents)."""
+
+    name: str
+    url: str
+    suite: str
+    components: List[str]
+    key_url: str
+    key_fingerprint: str
+
+
+class SlotContents:
+    """
+    What a pool adds to base.yaml's slot, from its config: apt repositories, packages, and images to pre-pull. build
+    installs them in each slot once it has launched, before its stop and its clean snapshot (see Build), and a relaunch
+    at every launch (Slot.reset): install() sends them to the slot as a JSON document, beside SLOT_CONTENTS_SCRIPT,
+    which installs them as root.
+
+    Every value is checked here when the config loads, against a form that lets in nothing a shell, apt or a sources
+    file would read as more than the value (CONTENTS_*); the script checks it again in the slot. A value reaches the
+    slot as data: in the document, and from there as an argument of its own to curl, gpg, apt-get or docker, or as a
+    field of the repository's deb822 source. A repository's key is trusted by its full fingerprint, and only for that
+    repository: see SLOT_CONTENTS_SCRIPT.
+    """
+
+    def __init__(self, apt_repositories: List[AptRepository], packages: List[str], prepull_images: List[str]) -> None:
+        """
+        :param apt_repositories: the repositories, in the order they are added.
+        :param packages: the packages, installed from Ubuntu's archive and the repositories together.
+        :param prepull_images: the images docker pulls, in order.
+        """
+        self.apt_repositories = apt_repositories
+        self.packages = packages
+        self.prepull_images = prepull_images
+
+    # --- Public properties ---
+
+    @property
+    def empty(self) -> bool:
+        """
+        :return: whether the config names no contents: the slots are then base.yaml's, and nothing is sent to them.
+        """
+        return not (self.apt_repositories or self.packages or self.prepull_images)
+
+    # --- Public methods ---
+
+    def document(self) -> bytes:
+        """
+        :return: the contents as the slot's script reads them: a JSON document with the config's keys and values.
+        """
+        return json.dumps(
+            {
+                "apt_repositories": [repository._asdict() for repository in self.apt_repositories],
+                "packages": self.packages,
+                "prepull_images": self.prepull_images,
+            }
+        ).encode()
+
+    @classmethod
+    def from_config(cls, raw: dict) -> "SlotContents":
+        """
+        Reads the contents' keys, apt_repositories, packages and prepull_images: each may be left out.
+
+        :param raw: the config, as parsed JSON.
+        :return: the contents; empty when the config names none.
+        :raises ValueError: when a key isn't of its type, or a value isn't of its form.
+        """
+        packages = cls._strings(raw, "packages", "packages is a list of Debian package names, such as golang")
+        for package in packages:
+            cls._check(
+                "packages",
+                package,
+                CONTENTS_PACKAGE,
+                "a Debian package name (lowercase letters, digits, +, - and ., two or more, from a letter or digit, "
+                "not ending in -)",
+            )
+        images = cls._strings(
+            raw, "prepull_images", "prepull_images is a list of images to pre-pull, such as postgres:18"
+        )
+        for image in images:
+            cls._check(
+                "prepull_images",
+                image,
+                CONTENTS_IMAGE,
+                f"an image (a name, and a registry, a tag or a sha256 digest if need be; {CONTENTS_IMAGE_LENGTH} "
+                "characters at most)",
+                CONTENTS_IMAGE_LENGTH,
+            )
+        listed = raw.get("apt_repositories")
+        if listed is None:
+            listed = []
+        if not isinstance(listed, list) or not all(isinstance(entry, dict) for entry in listed):
+            raise ValueError(
+                f"apt_repositories is a list of repositories, each an object with {', '.join(AptRepository._fields)}"
+            )
+        names: Set[str] = set()
+        return cls([cls._repository(entry, names) for entry in listed], packages, images)
+
+    def install(self, multipass: "Multipass", name: str, budget: int) -> None:
+        """
+        Installs the contents in a slot that has launched and whose base.yaml setup is ready, as root: sends them, as
+        document(), and SLOT_CONTENTS_SCRIPT with multipass transfer, from standard input, and runs the script. No
+        value is in a multipass command's arguments. Nothing at all when the contents are empty.
+
+        The two transfers and the script share the budget: a transfer gets CONTENTS_TRANSFER_SECONDS of it at most,
+        and the script what is left. Running out of it is no hang (see Build): the contents are slow, or stuck.
+
+        :param multipass: the multipass CLI.
+        :param name: the slot.
+        :param budget: seconds for the whole.
+        :raises SlotContentsError: when a step fails or runs out of time; the error says what failed, as the script
+            said it.
+        """
+        if self.empty:
+            return
+        started = time.monotonic()
+        LOG.info("[%s] adding the pool's contents: %s", name, self.summary())
+        try:
+            for path, data in ((CONTENTS_PATH, self.document()), (CONTENTS_SCRIPT_PATH, SLOT_CONTENTS_SCRIPT.encode())):
+                timeout = min(CONTENTS_TRANSFER_SECONDS, self._time_left(started, budget))
+                multipass.run("transfer", "-", f"{name}:{path}", timeout=timeout, stdin=data)
+        except MultipassError as error:
+            raise SlotContentsError(f"the pool's contents couldn't be sent to the slot: {error}") from error
+        script = ["sudo", "python3", "-I", CONTENTS_SCRIPT_PATH, CONTENTS_PATH]
+        try:
+            result = multipass.run("exec", name, "--", *script, check=False, timeout=self._time_left(started, budget))
+        except MultipassTimeout as error:
+            # The script may still run in the slot: build --force deletes the slot, and a relaunch does.
+            raise SlotContentsError(f"the pool's contents took over {budget} s: slow, or stuck") from error
+        except MultipassError as error:
+            raise SlotContentsError(f"the pool's contents couldn't be installed: {error}") from error
+        if result.returncode != 0:
+            said = [line.strip() for line in result.stderr.splitlines() if line.strip()]
+            cause = said[-1][:CONTENTS_CAUSE_LENGTH] if said else "it said nothing on its standard error"
+            raise SlotContentsError(f"the pool's contents failed (exit {result.returncode}): {cause}")
+        for line in result.stdout.splitlines():
+            if line.strip():
+                LOG.info("[%s] %s", name, line.strip())
+        LOG.info("[%s] the pool's contents are in, after %d s", name, time.monotonic() - started)
+
+    def summary(self) -> str:
+        """
+        :return: what the contents hold, for the log: how many of each, with the repositories' names and the images.
+        """
+        names = [repository.name for repository in self.apt_repositories]
+        repositories = f"{len(names)} apt {'repository' if len(names) == 1 else 'repositories'}"
+        packages = f"{len(self.packages)} package{'' if len(self.packages) == 1 else 's'}"
+        images = f"{len(self.prepull_images)} image{'' if len(self.prepull_images) == 1 else 's'} to pre-pull"
+        return ", ".join(
+            [
+                repositories + (f" ({', '.join(names)})" if names else ""),
+                packages,
+                images + (f" ({', '.join(self.prepull_images)})" if self.prepull_images else ""),
+            ]
+        )
+
+    # --- Private methods ---
+
+    @staticmethod
+    def _check(key: str, value: object, form: "re.Pattern", what: str, length: Optional[int] = None) -> str:
+        """
+        :param key: where the value is in the config, for the error.
+        :param value: the value.
+        :param form: its form.
+        :param what: what a value of that form is, for the error.
+        :param length: its longest length, if any.
+        :return: the value.
+        :raises ValueError: when the value isn't a string of that form.
+        """
+        if not isinstance(value, str) or not form.fullmatch(value) or (length is not None and len(value) > length):
+            raise ValueError(f"{key}: {value!r} isn't {what}")
+        return value
+
+    @classmethod
+    def _repository(cls, raw: dict, names: Set[str]) -> AptRepository:
+        """
+        :param raw: one of apt_repositories, as the config has it.
+        :param names: the names of the repositories before it, to which its own is added.
+        :return: the repository, its fingerprint in uppercase.
+        :raises ValueError: when a key is missing, unknown, or of the wrong type or form, or the name is taken.
+        """
+        missing = [key for key in AptRepository._fields if key not in raw]
+        if missing:
+            raise ValueError(f"apt_repositories: a repository is missing {', '.join(missing)}")
+        unknown = sorted(set(raw) - set(AptRepository._fields))
+        if unknown:
+            raise ValueError(f"apt_repositories: a repository has keys runnerd doesn't take: {', '.join(unknown)}")
+        url = "an https URL (a host, a port if need be, and a path of letters, digits and ._~+/-)"
+        name = cls._check(
+            "apt_repositories: name",
+            raw["name"],
+            CONTENTS_NAME,
+            "a name (lowercase letters, digits and -, 63 at most, the first a letter or digit)",
+        )
+        word = "a {} (letters, digits and ._-, the first a letter or digit)"
+        components = raw["components"]
+        if not isinstance(components, list) or not components:
+            raise ValueError('apt_repositories: components is a list of one or more components, such as ["main"]')
+        fingerprint = raw["key_fingerprint"]
+        # isascii(): str.upper() turns some other characters into letters, as "\ufb00" into "FF".
+        if not (isinstance(fingerprint, str) and fingerprint.isascii()) or not CONTENTS_FINGERPRINT.fullmatch(
+            fingerprint.upper()
+        ):
+            raise ValueError(
+                f"apt_repositories: key_fingerprint: {fingerprint!r} isn't a full fingerprint: 40 hex digits (64 for "
+                "the newer keys), without spaces"
+            )
+        if name in names:
+            raise ValueError(f"apt_repositories: two repositories named {name!r}")
+        names.add(name)
+        return AptRepository(
+            name=name,
+            url=cls._check("apt_repositories: url", raw["url"], CONTENTS_URL, url),
+            suite=cls._check("apt_repositories: suite", raw["suite"], CONTENTS_WORD, word.format("suite")),
+            components=[
+                cls._check("apt_repositories: components", component, CONTENTS_WORD, word.format("component"))
+                for component in components
+            ],
+            key_url=cls._check("apt_repositories: key_url", raw["key_url"], CONTENTS_URL, url),
+            key_fingerprint=fingerprint.upper(),
+        )
+
+    @staticmethod
+    def _strings(raw: dict, key: str, message: str) -> List[str]:
+        """
+        :param raw: the config, as parsed JSON.
+        :param key: a key that holds a list of strings.
+        :param message: the error, when it doesn't.
+        :return: the list; empty when the key is left out.
+        :raises ValueError: when the key isn't a list of strings.
+        """
+        value = raw.get(key)
+        if value is None:
+            return []
+        if not isinstance(value, list) or not all(isinstance(item, str) for item in value):
+            raise ValueError(message)
+        return value
+
+    @staticmethod
+    def _time_left(started: float, budget: int) -> int:
+        """
+        :param started: when the contents' install started, by time.monotonic().
+        :param budget: its seconds.
+        :return: the seconds left of the budget, in whole seconds, at least 1.
+        """
+        return max(1, int(started + budget - time.monotonic()))
+
+
+class Redaction:  # pylint: disable=too-few-public-methods
+    """
+    Keeps credentials out of what runnerd says: out of its errors, and so out of its log. What a token command or
+    GitHub says goes through scrub() before it goes into an error.
+    """
+
+    MARK = "[REDACTED]"
+
+    @classmethod
+    def scrub(cls, text: str, secrets: Iterable[str] = ()) -> str:
+        """
+        :param text: what a program or GitHub said.
+        :param secrets: what must not show: the token, or what the token command printed. Each of them, and each of its
+            words of 8 characters or more, is scrubbed.
+        :return: the text with each secret, and anything of a credential's form (CREDENTIAL_FORMS), replaced by MARK.
+        """
+        words = {word for secret in secrets for word in (secret.strip(), *secret.split()) if len(word) >= 8}
+        for word in sorted(words, key=len, reverse=True):
+            text = text.replace(word, cls.MARK)
+        return CREDENTIAL_FORMS.sub(cls.MARK, text)
+
+
+class PipeReader(threading.Thread):
+    """
+    Reads one of a command's pipes to its end, in a thread of its own, and keeps what it has read so far. The command's
+    end, or its kill, is then waited for in bounded time, and what it said is kept, even while a process it started
+    holds the pipe open: Popen.communicate after a kill waits for such a process, and on Windows even closing the pipe
+    does. The pipe is closed here, at its end.
+    """
+
+    def __init__(self, pipe: IO[bytes]) -> None:
+        """
+        :param pipe: the pipe, as Popen opened it.
+        """
+        super().__init__(daemon=True)
+        self.pipe = pipe
+        self.chunks: List[bytes] = []
+        self.lock = threading.Lock()
+
+    def data(self) -> bytes:
+        """
+        :return: what has been read so far.
+        """
+        with self.lock:
+            return b"".join(self.chunks)
+
+    def run(self) -> None:
+        """Reads the pipe until its end, then closes it."""
+        with self.pipe:
+            while True:
+                chunk = self.pipe.read1(65536)
+                if not chunk:
+                    return
+                with self.lock:
+                    self.chunks.append(chunk)
+
+
+class TokenCommand:  # pylint: disable=too-few-public-methods
+    """
+    token_command, run for one token (see Config.token): with no standard input, for TOKEN_COMMAND_SECONDS at most,
+    its two pipes read by PipeReaders.
+
+    Its standard output is the token's, and goes nowhere else: no error carries it, and no error is raised from a
+    subprocess exception that holds it. A failure, or a timeout, names the exit code and carries the end of the
+    command's standard error, scrubbed (see Redaction). Once the command has exited, or been killed, runnerd waits for
+    the rest of its output, and for the killed command to end, TOKEN_KILL_SECONDS at most in all: a process the command
+    started may hold its pipes open, and runnerd never waits for that one.
+    """
+
+    def __init__(self, argv: List[str]) -> None:
+        """
+        :param argv: the program and its arguments, as token_command has them.
+        """
+        self.argv = argv
+
+    def token(self) -> str:
+        """
+        :return: what the command printed, stripped.
+        :raises GitHubError: when the command can't start, exits non-zero, runs out of time and is killed, or exits 0
+            while a process it started still holds its standard output open, so that its output may not be whole.
+        """
+        program = self.argv[0]
+        try:
+            process = subprocess.Popen(  # pylint: disable=consider-using-with
+                self.argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE
+            )
+        except OSError as error:
+            # Nothing ran: no output to keep out of it.
+            raise GitHubError(
+                f"could not read the GitHub token: the token command ({program}) could not start: "
+                f"{error.strerror or error}"
+            ) from error
+        readers = [PipeReader(process.stdout), PipeReader(process.stderr)]
+        for reader in readers:
+            reader.start()
+        failure: Optional[str] = None
+        try:
+            code = process.wait(timeout=TOKEN_COMMAND_SECONDS)
+            if code != 0:
+                failure = f"exited {code}"
+        except subprocess.TimeoutExpired:
+            process.kill()
+            failure = f"took over {TOKEN_COMMAND_SECONDS} s, and was killed"
+        deadline = time.monotonic() + TOKEN_KILL_SECONDS
+        if failure is not None and process.returncode is None:
+            failure += self._killed(process, deadline)
+        for reader in readers:
+            reader.join(max(0.0, deadline - time.monotonic()))
+        stdout, stderr = (reader.data() for reader in readers)
+        if failure is None and readers[0].is_alive():
+            failure = "exited 0, but a process it started still holds its output open"
+        if failure is not None:
+            raise GitHubError(
+                f"could not read the GitHub token: the token command ({program}) {failure}{self._said(stderr, stdout)}"
+            )
+        return stdout.decode("utf-8", errors="replace").strip()
+
+    @staticmethod
+    def _killed(process: subprocess.Popen, deadline: float) -> str:
+        """
+        :param process: the command, killed.
+        :param deadline: by when it must have ended, by time.monotonic().
+        :return: its exit code, for its error; or that it hadn't ended by the deadline.
+        """
+        try:
+            return f" (exit {process.wait(timeout=max(0.0, deadline - time.monotonic()))})"
+        except subprocess.TimeoutExpired:
+            return f" (it hadn't ended {TOKEN_KILL_SECONDS} s later)"
+
+    @staticmethod
+    def _said(stderr: bytes, stdout: bytes) -> str:
+        """
+        :param stderr: a failed token command's standard error.
+        :param stdout: its standard output, which may hold the token: scrubbed out of the standard error, and never in
+            what this returns.
+        :return: its standard error's lines, on one line, scrubbed (see Redaction), then cut to their last
+            TOKEN_STDERR_CHARACTERS, after a colon; or that it said nothing.
+        """
+        printed = stdout.decode("utf-8", errors="replace")
+        lines = stderr.decode("utf-8", errors="replace").splitlines()
+        said = Redaction.scrub(" | ".join(line.strip() for line in lines if line.strip()), [printed])
+        if not said:
+            return ", with nothing on its standard error"
+        if len(said) > TOKEN_STDERR_CHARACTERS:
+            said = "..." + said[-TOKEN_STDERR_CHARACTERS:]
+        return f": {said}"
+
+
 class Config:  # pylint: disable=too-many-instance-attributes
     """The host's settings, from a JSON file (see mac.json, windows.json and ec2.json): one attribute per setting."""
 
@@ -244,6 +1091,7 @@ class Config:  # pylint: disable=too-many-instance-attributes
         self.cloud_init: str = os.path.join(here, raw.get("cloud_init", "base.yaml"))
         self.labels: List[str] = list(raw["labels"])
         self.runner_group_id: int = int(raw.get("runner_group_id", 1))
+        # The program that prints the token, and its arguments: run for every GitHub request (see token()).
         self.token_command: Optional[List[str]] = raw.get("token_command")
         self.token_file: Optional[str] = raw.get("token_file")
         self.require_ac_power: bool = bool(raw.get("require_ac_power", False))
@@ -253,11 +1101,23 @@ class Config:  # pylint: disable=too-many-instance-attributes
         self.dynamic_memory: Optional[dict] = None
         if raw.get("dynamic_memory"):
             self.dynamic_memory = parse_dynamic_memory(raw["dynamic_memory"])
+        # What the pool adds to base.yaml's slots: apt repositories, packages and images to pre-pull. build and a
+        # relaunch install them; run doesn't read them otherwise.
+        self.contents: SlotContents = SlotContents.from_config(raw)
 
         if self.slots < 1:
             raise ValueError("slots must be at least 1")
         if not self.labels:
             raise ValueError("labels must name at least one label")
+        if self.token_command is not None and not (
+            isinstance(self.token_command, list)
+            and self.token_command
+            and all(isinstance(arg, str) for arg in self.token_command)
+            and self.token_command[0]
+        ):
+            raise ValueError(
+                "token_command is a list of strings: the program that prints the token, then its arguments"
+            )
         if bool(self.token_command) == bool(self.token_file):
             raise ValueError("set exactly one of token_command and token_file")
         if self.reset not in ("snapshot", "relaunch"):
@@ -271,23 +1131,45 @@ class Config:  # pylint: disable=too-many-instance-attributes
 
     def token(self) -> str:
         """
-        Reads the token every time, so that a rotated one is picked up without a restart.
+        Reads the token every time, so that a rotated one is picked up without a restart: what token_command prints (see
+        TokenCommand), or token_file's text.
 
         :return: the GitHub token.
-        :raises GitHubError: when token_command fails, token_file can't be read, or the token is empty.
+        :raises GitHubError: when token_command fails or runs out of time, token_file can't be read, or what either
+            gives is empty or isn't one token. No such error holds the token, or anything token_command printed.
         """
-        try:
-            if self.token_command:
-                result = subprocess.run(self.token_command, check=True, capture_output=True, text=True)
-                token = result.stdout.strip()
-            else:
-                with open(self.token_file, encoding="utf-8") as token_file:
-                    token = token_file.read().strip()
-        except (OSError, subprocess.CalledProcessError) as error:
-            raise GitHubError(f"could not read the GitHub token: {error}") from error
+        if self.token_command:
+            token = TokenCommand(self.token_command).token()
+        else:
+            token = self._token_from_file()
         if not token:
             raise GitHubError("the GitHub token is empty")
+        if not TOKEN_FORM.fullmatch(token):
+            # Not repeated: it may be the token with something else, a warning on a second line, say.
+            raise GitHubError(
+                "what was read as the GitHub token isn't a token: it holds whitespace or a character no token has, "
+                "such as a second line"
+            )
         return token
+
+    def _token_from_file(self) -> str:
+        """
+        Reads token_file as UTF-8 text. A file that isn't makes an error that holds nothing of it: UnicodeDecodeError's
+        own repr holds the bytes.
+
+        :return: the file's text, stripped.
+        :raises GitHubError: when the file can't be read, or isn't UTF-8 text.
+        """
+        try:
+            with open(self.token_file, "rb") as token_file:
+                data = token_file.read()
+        except OSError as error:
+            raise GitHubError(f"could not read the GitHub token: {error}") from error
+        try:
+            return data.decode("utf-8").strip()
+        except UnicodeDecodeError:
+            pass
+        raise GitHubError(f"could not read the GitHub token: {self.token_file} isn't UTF-8 text")
 
 
 class GitHub:
@@ -300,6 +1182,21 @@ class GitHub:
         self.registered: Set[str] = set()
 
     def _request(self, method: str, path: str, body: Optional[dict] = None) -> Tuple[int, Optional[dict]]:
+        """
+        Calls GitHub's REST API with the token, read for this call.
+
+        An error says the status and GitHub's answer, or the cause, scrubbed of the token and of anything of a
+        credential's form (see Redaction), and is raised outside urllib's handlers: their exceptions, which may reflect
+        the request's Authorization, are in no traceback.
+
+        :param method: GET, POST or DELETE.
+        :param path: the API path, from /orgs.
+        :param body: the request's JSON body, if any.
+        :return: the status and the answer's JSON (None when it has none); 404 and None for an answer of 404.
+        :raises GitHubError: when the token can't be read, GitHub answers anything but success or 404, the request
+            fails, or the answer isn't JSON.
+        """
+        token = self.config.token()
         data = json.dumps(body).encode() if body is not None else None
         request = urllib.request.Request(
             API_URL + path,
@@ -307,23 +1204,43 @@ class GitHub:
             method=method,
             headers={
                 "Accept": "application/vnd.github+json",
-                "Authorization": "Bearer " + self.config.token(),
+                "Authorization": "Bearer " + token,
                 "X-GitHub-Api-Version": "2022-11-28",
                 "User-Agent": "runnerd",
             },
         )
+        failure: Optional[str] = None
+        code, payload = 0, b""
         try:
             with urllib.request.urlopen(request, timeout=30) as response:
-                payload = response.read()
-                return response.status, json.loads(payload) if payload else None
+                code, payload = response.status, response.read()
         except urllib.error.HTTPError as error:
             if error.code == 404:
                 return 404, None
-            detail = error.read().decode(errors="replace")
-            raise GitHubError(f"GitHub {method} {path}: {error.code} {detail}") from error
+            failure = f"{error.code} {self._detail(error)}"
         except (OSError, http.client.HTTPException, ValueError) as error:
-            # No network or DNS yet, a timeout, a dropped connection, or a body that isn't JSON.
-            raise GitHubError(f"GitHub {method} {path}: {error}") from error
+            # No network or DNS yet, a timeout, a dropped connection.
+            failure = str(error)
+        if failure is not None:
+            said = Redaction.scrub(failure, [token])[:GITHUB_DETAIL_CHARACTERS]
+            raise GitHubError(f"GitHub {method} {path}: {said}")
+        try:
+            return code, json.loads(payload) if payload else None
+        except ValueError:
+            # What an answer that isn't JSON holds doesn't go into the error.
+            pass
+        raise GitHubError(f"GitHub {method} {path}: the answer isn't JSON")
+
+    @staticmethod
+    def _detail(error: urllib.error.HTTPError) -> str:
+        """
+        :param error: GitHub's answer to a failed request.
+        :return: its body, as text; nothing if it can't be read.
+        """
+        try:
+            return error.read().decode(errors="replace")
+        except (OSError, http.client.HTTPException):
+            return ""
 
     def jit_config(self, name: str) -> Tuple[int, str]:
         """Registers a one-job runner; returns its ID and the encoded configuration run.sh takes."""
@@ -1456,7 +2373,7 @@ class Slot(threading.Thread):
             self.draining.wait(POWER_POLL_SECONDS)
 
     def reset(self) -> None:
-        """Brings the slot back to how base.yaml left it, and boots it."""
+        """Brings the slot back to how base.yaml and the pool's contents left it, and boots it."""
         if self.config.reset == "snapshot":
             with LIFECYCLE:
                 LOG.info("[%s] restoring the clean snapshot", self.slot)
@@ -1474,6 +2391,7 @@ class Slot(threading.Thread):
                 self.multipass.delete(self.slot)
                 self._restored()
             self.multipass.launch(self.slot, self.config)
+            self.config.contents.install(self.multipass, self.slot, LAUNCH_TIMEOUT_SECONDS)
 
     def serve_one_job(self) -> None:
         """
@@ -1648,23 +2566,32 @@ class Slot(threading.Thread):
 
 class Build:  # pylint: disable=too-few-public-methods
     """
-    build: launches every slot from the cloud-init file at once, and snapshots each one stopped.
+    build: launches every slot from the cloud-init file at once, a thread each; once they have all launched, installs
+    the pool's contents in each (see SlotContents), stops it, and snapshots it.
 
     Bounded (Linux), each launch has a budget (see Multipass.launch), and a slot whose launch hangs (MultipassTimeout)
-    is looked into (_diagnose) and deleted (_purge), and built again once the other slots are done: the slots that
-    hung, together, which in all but the rarest build is one slot alone. A second hang fails it. Only a hang is
-    retried: a launch that fails (a cloud-init error, no ready marker, a wrong fingerprint on Docker's key) stays a
-    failure, whose cause a retry would hide. Not bounded (Mac and Windows), a hang is a failure like any other, and
-    every command has the time it always had.
+    is looked into (_diagnose) and deleted (_purge), and launched again once the other slots have launched: the slots
+    that hung, together, which in all but the rarest build is one slot alone. No other slot launches or installs
+    anything meanwhile: the contents wait until the second launches are over. A second hang fails the slot, and the
+    build with it, at once (_give_up): the slots that have launched, and any whose second launch works after that, are
+    deleted unbuilt instead of finished, so that no contents' time keeps build from failing. Only a hang is retried: a
+    launch that fails (a cloud-init error, no ready marker, a wrong fingerprint on Docker's key) stays a failure, whose
+    cause a retry would hide, and so do contents that fail or run out of their time (SlotContentsError), which are no
+    hang; the other slots are built all the same. Not bounded (Mac and Windows), a hang is a failure like any other,
+    every command has the time it always had, and the contents get LAUNCH_TIMEOUT_SECONDS.
 
-    Bounded, every wait of the build has a bound, and they add up to under 25 minutes, whatever hangs:
+    Bounded, every wait of the build has a bound:
     - before a slot's first launch, a list (BUILD_LIST_SECONDS, 30 s) and, with --force over a slot that exists, its
       delete (PURGE_SECONDS, 120 s): 150 s;
     - a launch, cloud-init and the ready check: the budget + 2 * LAUNCH_STEP_SECONDS, 510 s; 390 s the second time;
-    - after a launch, the stop and the snapshot (90 + 90 s, and no list: see BUILD_LIST_SECONDS); after a hang, the
-      diagnosis (5 * DIAGNOSE_SECONDS) and the purge (PURGE_SECONDS + DIAGNOSE_SECONDS): 210 s at most either way.
-    The second round starts within 150 + 510 + 210 = 870 s of the start, a slot that hangs again is logged as not
-    built within 870 + 390 = 1260 s, and build returns within 1260 + 210 = 1470 s. Without --force, 120 s sooner.
+    - after a hang, the diagnosis (5 * DIAGNOSE_SECONDS) and the purge (PURGE_SECONDS + DIAGNOSE_SECONDS): 210 s;
+    - once the launches are over, the contents (CONTENTS_SECONDS, 600 s), the stop and the snapshot (90 + 90 s, and no
+      list: see BUILD_LIST_SECONDS): 780 s.
+    The second round starts within 150 + 510 + 210 = 870 s of the start. A slot that hangs again is logged as not built
+    within 870 + 390 = 1260 s; the launched slots are then deleted (PURGE_SECONDS) while it is looked into and deleted,
+    and build returns 1 within 1260 + 210 = 1470 s, whatever the other slots' launches did. With no hang, build returns
+    within 150 + 510 + 780 = 1440 s; when a slot's second launch works, within 1260 + 780 = 2040 s. Without --force,
+    120 s sooner.
     """
 
     def __init__(self, config: Config, multipass: Multipass, force: bool, bounded: bool):
@@ -1680,69 +2607,44 @@ class Build:  # pylint: disable=too-few-public-methods
         self.bounded = bounded
         if bounded:
             self.list_timeout, self.snapshot_timeout = BUILD_LIST_SECONDS, BUILD_SNAPSHOT_SECONDS
+            self.contents_timeout = CONTENTS_SECONDS
         else:
             self.list_timeout, self.snapshot_timeout = MULTIPASS_TIMEOUT_SECONDS, SNAPSHOT_TIMEOUT_SECONDS
-        # The slots built, and those whose launch hung once and that were deleted, in the order their threads got
-        # there: a thread that ended on an unexpected error never gets to either.
+            self.contents_timeout = LAUNCH_TIMEOUT_SECONDS
+        # The slots launched and ready, those built, and those whose launch hung once and that were deleted, in the
+        # order their threads got there: a thread that ended on an unexpected error never gets to any of them.
+        self.launched: List[str] = []
         self.built: List[str] = []
         self.hung: List[str] = []
+        # The slot that hung twice, once one has: the build has failed, and no slot is finished any more (_give_up).
+        self.hung_twice: Optional[str] = None
+        # Held while launched or hung_twice change.
+        self.lock = threading.Lock()
 
     def run(self) -> int:
         """
-        Builds the slots, then builds those whose launch hung again.
+        Launches the slots, then those whose launch hung again; then, unless a slot hung twice, installs the pool's
+        contents in every slot that has launched, and stops and snapshots it.
 
         :return: 0 when every slot is built (or already exists, without force), 1 otherwise.
         """
-        self._round(self.config.slot_names(), again=False)
+        names = self.config.slot_names()
+        if self.config.contents.empty:
+            LOG.info("the slots get base.yaml's setup alone: the config names no packages, apt repositories or images")
+        else:
+            LOG.info("the slots get base.yaml's setup and the pool's contents: %s", self.config.contents.summary())
+        self._round(self._launch_one, names, False)
         if self.hung:
-            hung = [name for name in self.config.slot_names() if name in self.hung]
-            LOG.info("building %s again, now that the other slots are done", ", ".join(hung))
-            self._round(hung, again=True)
-        failures = [name for name in self.config.slot_names() if name not in self.built]
+            hung = [name for name in names if name in self.hung]
+            LOG.info("launching %s again, alone, now that the other slots have launched", ", ".join(hung))
+            self._round(self._launch_one, hung, True)
+        if self.hung_twice is None:
+            self._round(self._finish_one, [name for name in names if name in self.launched])
+        failures = [name for name in names if name not in self.built]
         if failures:
             LOG.error("failed: %s", ", ".join(failures))
             return 1
         return 0
-
-    def _build_one(self, name: str, again: bool) -> None:
-        """
-        Builds one slot, in a thread of its own: launches it, stops it, and snapshots it. A failure is logged.
-
-        :param name: the slot.
-        :param again: True when its launch hung once already, and the slot was deleted: a second hang fails it.
-        """
-        try:
-            if not again and self.multipass.state(name, self.list_timeout) is not None:
-                if not self.force:
-                    LOG.info("[%s] exists; --force rebuilds it", name)
-                    self.built.append(name)
-                    return
-                if self.bounded:
-                    # The list above found it: no second one, as Multipass.delete would make.
-                    self.multipass.run("delete", "--purge", name, timeout=PURGE_SECONDS)
-                else:
-                    self.multipass.delete(name)
-            LOG.info("[%s] launching from %s", name, self.config.cloud_init)
-            budget = (RETRY_BUDGET_SECONDS if again else LAUNCH_BUDGET_SECONDS) if self.bounded else None
-            try:
-                self.multipass.launch(name, self.config, budget)
-            except MultipassTimeout as error:
-                if not self.bounded:
-                    raise
-                self._hung(name, again, error)
-                return
-            if self.bounded:
-                # After a launch and a ready check that succeeded, the slot is Running; if it isn't, multipass stop says
-                # so itself. No list first (see BUILD_LIST_SECONDS).
-                self.multipass.run("stop", name, timeout=BUILD_STOP_SECONDS)
-            else:
-                self.multipass.stop(name)
-            if self.config.reset == "snapshot":
-                self.multipass.snapshot(name, timeout=self.snapshot_timeout)
-            LOG.info("[%s] built", name)
-            self.built.append(name)
-        except MultipassError:
-            LOG.exception("[%s] build failed", name)
 
     def _diagnose(self, name: str) -> None:
         """
@@ -1773,25 +2675,153 @@ class Build:  # pylint: disable=too-few-public-methods
         )
         self._report(name, "cloud-init in it", [path, "exec", name, "--", "cloud-init", "status", "--long"])
 
+    def _discard(self, name: str) -> None:
+        """
+        Deletes a slot that has launched, once another has hung twice: the build has failed, and the slot isn't
+        finished. Deleted, the next build doesn't take it for built.
+
+        :param name: the slot.
+        """
+        LOG.warning(
+            "[%s] not built: %s hung twice, and the build fails at once: deleting it, so that the next build builds it",
+            name,
+            self.hung_twice,
+        )
+        try:
+            self.multipass.run("delete", "--purge", name, timeout=PURGE_SECONDS)
+        except MultipassError:
+            LOG.exception(
+                "[%s] could not be deleted: delete it (multipass delete --purge %s) before the next build", name, name
+            )
+
+    def _finish_one(self, name: str) -> None:
+        """
+        Finishes one slot that has launched, in a thread of its own: installs the pool's contents in it, stops it, and
+        snapshots it. A failure is logged; contents that fail say what failed.
+
+        :param name: the slot.
+        """
+        try:
+            self.config.contents.install(self.multipass, name, self.contents_timeout)
+            self._snapshot(name)
+            LOG.info("[%s] built", name)
+            self.built.append(name)
+        except SlotContentsError as error:
+            LOG.error("[%s] build failed: %s", name, error)
+        except MultipassError:
+            LOG.exception("[%s] build failed", name)
+
+    def _give_up(self, name: str) -> List[threading.Thread]:
+        """
+        After a slot's second hang: the build has failed. Deletes every slot that has launched, each in a thread of its
+        own, while the slot that hung is looked into: none will be finished.
+
+        :param name: the slot that hung twice.
+        :return: the threads that delete them, started, for the slot's thread to wait for; none when another slot
+            hung twice before.
+        """
+        with self.lock:
+            if self.hung_twice is not None:
+                return []
+            self.hung_twice = name
+            deletions = [threading.Thread(target=self._discard, args=(other,)) for other in self.launched]
+        for thread in deletions:
+            thread.start()
+        return deletions
+
     def _hung(self, name: str, again: bool, error: MultipassTimeout) -> None:
         """
-        After the slot's launch hung: logs it, looks into it, deletes it, and, the first time, has run() build it again.
+        After the slot's launch hung: logs it, looks into it, and deletes it: to be launched again the first time (run()
+        does), and so that the next build doesn't take it for built the second, when the build fails at once
+        (_give_up).
 
         :param name: the slot.
         :param again: whether its launch hung once already.
         :param error: what hung.
-        :raises MultipassError: when the slot can't be deleted (see _purge): then it isn't built again.
+        :raises MultipassError: when the slot can't be deleted (see _purge): then it isn't launched again.
         """
+        deletions: List[threading.Thread] = []
         if again:
             LOG.error("[%s] the launch hung again (%s): not built", name, error)
+            deletions = self._give_up(name)
         else:
-            LOG.error(
-                "[%s] the launch hung (%s): deleting the slot, to build it again once the others are done", name, error
-            )
-        self._diagnose(name)
-        self._purge(name)
+            LOG.error("[%s] the launch hung (%s): deleting the slot, to launch it again", name, error)
+        try:
+            self._diagnose(name)
+            self._purge(name)
+        finally:
+            # The launched slots' deletions run meanwhile: done by the time this slot's thread is.
+            for thread in deletions:
+                thread.join()
         if not again:
             self.hung.append(name)
+
+    def _round(self, step: Callable[..., None], names: List[str], *args: object) -> None:
+        """
+        Runs a step of the build for the slots at once, a thread each, and returns once every one has done it or failed.
+
+        :param step: _launch_one or _finish_one.
+        :param names: the slots.
+        :param args: the step's arguments after the slot's name.
+        """
+        threads = [threading.Thread(target=step, args=(name, *args)) for name in names]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+
+    def _snapshot(self, name: str) -> None:
+        """
+        Stops a slot that has launched and has its contents, and takes its clean snapshot (with reset: "snapshot").
+
+        :param name: the slot.
+        :raises MultipassError: when the slot doesn't stop, or the snapshot fails.
+        """
+        if self.bounded:
+            # After a launch and a ready check that succeeded, the slot is Running; if it isn't, multipass stop says so
+            # itself. No list first (see BUILD_LIST_SECONDS).
+            self.multipass.run("stop", name, timeout=BUILD_STOP_SECONDS)
+        else:
+            self.multipass.stop(name)
+        if self.config.reset == "snapshot":
+            self.multipass.snapshot(name, timeout=self.snapshot_timeout)
+
+    def _launch_one(self, name: str, again: bool) -> None:
+        """
+        Launches one slot, in a thread of its own, deleting it first if it exists and --force says so. A hang, bounded,
+        has run() launch it again; a second hang fails the build at once (_give_up). A failure is logged.
+
+        :param name: the slot.
+        :param again: True when its launch hung once already, and the slot was deleted: a second hang fails it.
+        """
+        try:
+            if not again and self.multipass.state(name, self.list_timeout) is not None:
+                if not self.force:
+                    LOG.info("[%s] exists; --force rebuilds it", name)
+                    self.built.append(name)
+                    return
+                if self.bounded:
+                    # The list above found it: no second one, as Multipass.delete would make.
+                    self.multipass.run("delete", "--purge", name, timeout=PURGE_SECONDS)
+                else:
+                    self.multipass.delete(name)
+            LOG.info("[%s] launching from %s", name, self.config.cloud_init)
+            budget = (RETRY_BUDGET_SECONDS if again else LAUNCH_BUDGET_SECONDS) if self.bounded else None
+            try:
+                self.multipass.launch(name, self.config, budget)
+            except MultipassTimeout as error:
+                if not self.bounded:
+                    raise
+                self._hung(name, again, error)
+                return
+            with self.lock:
+                if self.hung_twice is None:
+                    self.launched.append(name)
+                    return
+            # Another slot hung twice while this one launched again.
+            self._discard(name)
+        except MultipassError:
+            LOG.exception("[%s] build failed", name)
 
     def _purge(self, name: str) -> None:
         """
@@ -1836,19 +2866,6 @@ class Build:  # pylint: disable=too-few-public-methods
             raise failed
         LOG.info("[%s] there was no instance to delete", name)
 
-    def _round(self, names: List[str], again: bool) -> None:
-        """
-        Builds the slots at once, a thread each, and returns once every one is built or has failed.
-
-        :param names: the slots.
-        :param again: whether their launch hung once already.
-        """
-        threads = [threading.Thread(target=self._build_one, args=(name, again)) for name in names]
-        for thread in threads:
-            thread.start()
-        for thread in threads:
-            thread.join()
-
     @staticmethod
     def _report(name: str, title: str, argv: List[str], keep: Optional[Callable[[str], object]] = None) -> None:
         """
@@ -1883,8 +2900,8 @@ class Build:  # pylint: disable=too-few-public-methods
 
 def build(config: Config, multipass: Multipass, force: bool) -> int:
     """
-    Creates the slots from base.yaml, in parallel, and snapshots each one stopped (see Build). On Linux, every wait is
-    bounded, and a slot whose launch hangs is built again.
+    Creates the slots from base.yaml, in parallel, installs the pool's contents in each, and snapshots each one stopped
+    (see Build). On Linux, every wait is bounded, and a slot whose launch hangs is launched again.
 
     :return: 0 when every slot is built (or already exists, without force), 1 otherwise.
     """
