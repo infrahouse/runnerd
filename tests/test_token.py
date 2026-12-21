@@ -9,14 +9,13 @@ The stand-in commands are this Python, run with -c: they work on every host.
 import io
 import logging
 import pathlib
-import subprocess
 import sys
 import threading
 import time
 import traceback
 import urllib.error
 import urllib.request
-from typing import Callable, List, Tuple
+from typing import Callable, List
 
 import pytest
 from conftest import FakeMultipassCLI

@@ -7,7 +7,7 @@ recursive=yes
 max-line-length=120
 # runnerd is one file on purpose: a host gets it by copying it, and runs it with the system's Python. It carries the
 # scripts it sends into the slots too (RUNNER_SCRIPT, SLOT_CONTENTS_SCRIPT).
-max-module-lines=3200
+max-module-lines=3300
 
 [DESIGN]
 # Multipass keeps its recovery and session state next to its path; Slot takes its config, Multipass, GitHub and

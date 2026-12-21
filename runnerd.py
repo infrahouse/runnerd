@@ -39,7 +39,7 @@ import urllib.error
 import urllib.request
 import uuid
 from types import FrameType, TracebackType
-from typing import Callable, Dict, Iterable, Iterator, List, NamedTuple, Optional, Set, Tuple, Type
+from typing import IO, Callable, Dict, Iterable, Iterator, List, NamedTuple, Optional, Set, Tuple, Type
 
 API_URL = "https://api.github.com"
 SNAPSHOT = "clean"
@@ -594,7 +594,8 @@ TOKEN_STDERR_CHARACTERS = 500
 # A token: printable ASCII, no whitespace. Anything more (a second line, say) would go into a request's header, and
 # http.client's error for a header it can't send repeats the header.
 TOKEN_FORM = re.compile(r"[!-~]+")
-# After killing a token command that ran out of time: how long runnerd waits for the rest of its standard error.
+# Once a token command has exited, or been killed after TOKEN_COMMAND_SECONDS: how long runnerd waits, at most, for
+# the rest of its output and for a killed one to end (see TokenCommand).
 TOKEN_KILL_SECONDS = 5
 # What a credential looks like, for Redaction, wherever it starts, after a letter or an underscore too: GitHub's tokens
 # (ghp_, gho_, ghu_, ghs_, ghr_ and github_pat_ with all that follows of base64url and dots, a stateless installation
@@ -946,6 +947,132 @@ class Redaction:  # pylint: disable=too-few-public-methods
         return CREDENTIAL_FORMS.sub(cls.MARK, text)
 
 
+class PipeReader(threading.Thread):
+    """
+    Reads one of a command's pipes to its end, in a thread of its own, and keeps what it has read so far. The command's
+    end, or its kill, is then waited for in bounded time, and what it said is kept, even while a process it started
+    holds the pipe open: Popen.communicate after a kill waits for such a process, and on Windows even closing the pipe
+    does. The pipe is closed here, at its end.
+    """
+
+    def __init__(self, pipe: IO[bytes]) -> None:
+        """
+        :param pipe: the pipe, as Popen opened it.
+        """
+        super().__init__(daemon=True)
+        self.pipe = pipe
+        self.chunks: List[bytes] = []
+        self.lock = threading.Lock()
+
+    def data(self) -> bytes:
+        """
+        :return: what has been read so far.
+        """
+        with self.lock:
+            return b"".join(self.chunks)
+
+    def run(self) -> None:
+        """Reads the pipe until its end, then closes it."""
+        with self.pipe:
+            while True:
+                chunk = self.pipe.read1(65536)
+                if not chunk:
+                    return
+                with self.lock:
+                    self.chunks.append(chunk)
+
+
+class TokenCommand:  # pylint: disable=too-few-public-methods
+    """
+    token_command, run for one token (see Config.token): with no standard input, for TOKEN_COMMAND_SECONDS at most,
+    its two pipes read by PipeReaders.
+
+    Its standard output is the token's, and goes nowhere else: no error carries it, and no error is raised from a
+    subprocess exception that holds it. A failure, or a timeout, names the exit code and carries the end of the
+    command's standard error, scrubbed (see Redaction). Once the command has exited, or been killed, runnerd waits for
+    the rest of its output, and for the killed command to end, TOKEN_KILL_SECONDS at most in all: a process the command
+    started may hold its pipes open, and runnerd never waits for that one.
+    """
+
+    def __init__(self, argv: List[str]) -> None:
+        """
+        :param argv: the program and its arguments, as token_command has them.
+        """
+        self.argv = argv
+
+    def token(self) -> str:
+        """
+        :return: what the command printed, stripped.
+        :raises GitHubError: when the command can't start, exits non-zero, runs out of time and is killed, or exits 0
+            while a process it started still holds its standard output open, so that its output may not be whole.
+        """
+        program = self.argv[0]
+        try:
+            process = subprocess.Popen(  # pylint: disable=consider-using-with
+                self.argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE
+            )
+        except OSError as error:
+            # Nothing ran: no output to keep out of it.
+            raise GitHubError(
+                f"could not read the GitHub token: the token command ({program}) could not start: "
+                f"{error.strerror or error}"
+            ) from error
+        readers = [PipeReader(process.stdout), PipeReader(process.stderr)]
+        for reader in readers:
+            reader.start()
+        failure: Optional[str] = None
+        try:
+            code = process.wait(timeout=TOKEN_COMMAND_SECONDS)
+            if code != 0:
+                failure = f"exited {code}"
+        except subprocess.TimeoutExpired:
+            process.kill()
+            failure = f"took over {TOKEN_COMMAND_SECONDS} s, and was killed"
+        deadline = time.monotonic() + TOKEN_KILL_SECONDS
+        if failure is not None and process.returncode is None:
+            failure += self._killed(process, deadline)
+        for reader in readers:
+            reader.join(max(0.0, deadline - time.monotonic()))
+        stdout, stderr = (reader.data() for reader in readers)
+        if failure is None and readers[0].is_alive():
+            failure = "exited 0, but a process it started still holds its output open"
+        if failure is not None:
+            raise GitHubError(
+                f"could not read the GitHub token: the token command ({program}) {failure}{self._said(stderr, stdout)}"
+            )
+        return stdout.decode("utf-8", errors="replace").strip()
+
+    @staticmethod
+    def _killed(process: subprocess.Popen, deadline: float) -> str:
+        """
+        :param process: the command, killed.
+        :param deadline: by when it must have ended, by time.monotonic().
+        :return: its exit code, for its error; or that it hadn't ended by the deadline.
+        """
+        try:
+            return f" (exit {process.wait(timeout=max(0.0, deadline - time.monotonic()))})"
+        except subprocess.TimeoutExpired:
+            return f" (it hadn't ended {TOKEN_KILL_SECONDS} s later)"
+
+    @staticmethod
+    def _said(stderr: bytes, stdout: bytes) -> str:
+        """
+        :param stderr: a failed token command's standard error.
+        :param stdout: its standard output, which may hold the token: scrubbed out of the standard error, and never in
+            what this returns.
+        :return: its standard error's lines, on one line, scrubbed (see Redaction), then cut to their last
+            TOKEN_STDERR_CHARACTERS, after a colon; or that it said nothing.
+        """
+        printed = stdout.decode("utf-8", errors="replace")
+        lines = stderr.decode("utf-8", errors="replace").splitlines()
+        said = Redaction.scrub(" | ".join(line.strip() for line in lines if line.strip()), [printed])
+        if not said:
+            return ", with nothing on its standard error"
+        if len(said) > TOKEN_STDERR_CHARACTERS:
+            said = "..." + said[-TOKEN_STDERR_CHARACTERS:]
+        return f": {said}"
+
+
 class Config:  # pylint: disable=too-many-instance-attributes
     """The host's settings, from a JSON file (see mac.json, windows.json and ec2.json): one attribute per setting."""
 
@@ -1005,14 +1132,14 @@ class Config:  # pylint: disable=too-many-instance-attributes
     def token(self) -> str:
         """
         Reads the token every time, so that a rotated one is picked up without a restart: what token_command prints (see
-        _token_from_command), or token_file's text.
+        TokenCommand), or token_file's text.
 
         :return: the GitHub token.
         :raises GitHubError: when token_command fails or runs out of time, token_file can't be read, or what either
             gives is empty or isn't one token. No such error holds the token, or anything token_command printed.
         """
         if self.token_command:
-            token = self._token_from_command()
+            token = TokenCommand(self.token_command).token()
         else:
             token = self._token_from_file()
         if not token:
@@ -1043,82 +1170,6 @@ class Config:  # pylint: disable=too-many-instance-attributes
         except UnicodeDecodeError:
             pass
         raise GitHubError(f"could not read the GitHub token: {self.token_file} isn't UTF-8 text")
-
-    def _token_from_command(self) -> str:
-        """
-        Runs token_command, with no standard input, for TOKEN_COMMAND_SECONDS at most.
-
-        Its standard output is the token's, and goes nowhere else: no error carries it, and the error is raised outside
-        the handlers of subprocess's own exceptions, so that no traceback shows them: TimeoutExpired holds the output
-        so far. A failure, or a timeout, names the exit code and carries the end of the command's standard error.
-
-        :return: what the command printed, stripped.
-        :raises GitHubError: when the command can't start, exits non-zero, or runs out of time and is killed.
-        """
-        program = self.token_command[0]
-        stdout, stderr = b"", b""
-        failure: Optional[str] = None
-        try:
-            with subprocess.Popen(
-                self.token_command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE
-            ) as process:
-                try:
-                    stdout, stderr = process.communicate(timeout=TOKEN_COMMAND_SECONDS)
-                except subprocess.TimeoutExpired:
-                    process.kill()
-                    stdout, stderr = self._rest_of(process)
-                    failure = f"took over {TOKEN_COMMAND_SECONDS} s, and was killed (exit {process.returncode})"
-                else:
-                    if process.returncode != 0:
-                        failure = f"exited {process.returncode}"
-        except OSError as error:
-            # Nothing ran: no output to keep out of it.
-            raise GitHubError(
-                f"could not read the GitHub token: the token command ({program}) could not start: "
-                f"{error.strerror or error}"
-            ) from error
-        if failure is not None:
-            raise GitHubError(
-                f"could not read the GitHub token: the token command ({program}) {failure}{self._said(stderr, stdout)}"
-            )
-        return stdout.decode("utf-8", errors="replace").strip()
-
-    @staticmethod
-    def _rest_of(process: subprocess.Popen) -> Tuple[bytes, bytes]:
-        """
-        After killing a token command that ran out of time: what it printed, collected for TOKEN_KILL_SECONDS at most.
-        communicate() reads on from where the one that timed out stopped; on Windows that is all there is, as the
-        timeout's exception holds no output there.
-
-        :param process: the killed command.
-        :return: its standard output, which only scrubbing uses, and its standard error.
-        """
-        try:
-            return process.communicate(timeout=TOKEN_KILL_SECONDS)
-        except subprocess.TimeoutExpired as late:
-            # A process the command started still holds its output open: what came until now.
-            process.wait()
-            stdout = late.output if isinstance(late.output, bytes) else b""
-            stderr = late.stderr if isinstance(late.stderr, bytes) else b""
-            return stdout, stderr
-
-    @staticmethod
-    def _said(stderr: bytes, stdout: bytes) -> str:
-        """
-        :param stderr: a failed token command's standard error.
-        :param stdout: its standard output, which may hold the token: scrubbed out of the standard error, and never in
-            what this returns.
-        :return: its standard error's lines, on one line, scrubbed (see Redaction), then cut to their last
-            TOKEN_STDERR_CHARACTERS, after a colon; or that it said nothing.
-        """
-        printed = stdout.decode("utf-8", errors="replace")
-        lines = stderr.decode("utf-8", errors="replace").splitlines()
-        said = Redaction.scrub(" | ".join(line.strip() for line in lines if line.strip()), [printed])
-        if not said:
-            return ", with nothing on its standard error"
-        if len(said) > TOKEN_STDERR_CHARACTERS:
-            said = "..." + said[-TOKEN_STDERR_CHARACTERS:]
-        return f": {said}"
 
 
 class GitHub:
