@@ -332,7 +332,7 @@ class Reflecting:  # pylint: disable=too-few-public-methods
         raise urllib.error.URLError(f"proxy refused {authorization}")
 
 
-@pytest.mark.parametrize("kind, kept", [("http", "401 "), ("transport", "proxy refused ")])
+@pytest.mark.parametrize("kind, kept", [("http", "401 "), ("transport", "<urlopen error proxy refused ")])
 def test_a_github_error_that_reflects_the_token_doesnt_pass_it_on(
     config_path: Callable[..., str],
     tmp_path: pathlib.Path,

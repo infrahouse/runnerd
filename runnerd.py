@@ -39,7 +39,7 @@ import urllib.error
 import urllib.request
 import uuid
 from types import FrameType, TracebackType
-from typing import Callable, Dict, Iterator, List, NamedTuple, Optional, Set, Tuple, Type
+from typing import Callable, Dict, Iterable, Iterator, List, NamedTuple, Optional, Set, Tuple, Type
 
 API_URL = "https://api.github.com"
 SNAPSHOT = "clean"
@@ -574,6 +574,17 @@ TOKEN_STDERR_CHARACTERS = 500
 # A token: printable ASCII, no whitespace. Anything more (a second line, say) would go into a request's header, and
 # http.client's error for a header it can't send repeats the header.
 TOKEN_FORM = re.compile(r"[!-~]+")
+# After killing a token command that ran out of time: how long runnerd waits for the rest of its standard error.
+TOKEN_KILL_SECONDS = 5
+# What a credential looks like, for Redaction: GitHub's tokens (ghp_, gho_, ghu_, ghs_, ghr_, github_pat_, and an
+# installation token's older v1. form), a JWT such as a GitHub App's, and whatever follows Bearer.
+CREDENTIAL_FORMS = re.compile(
+    r"\b(?:gh[pousr]_[A-Za-z0-9_]{16,}|github_pat_[A-Za-z0-9_]{16,}|v1\.[0-9a-f]{40})"
+    r"|\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+"
+    r"|(?i:bearer)\s+[!-~]+"
+)
+# How much of GitHub's answer to a failed request an error carries.
+GITHUB_DETAIL_CHARACTERS = 500
 POWERSHELL = r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe"
 # Linux: nft, which lists the kernel's ruleset for SlotRules, and the seconds it gets.
 NFT = "/usr/sbin/nft"
@@ -890,6 +901,28 @@ class SlotContents:
         return max(1, int(started + budget - time.monotonic()))
 
 
+class Redaction:  # pylint: disable=too-few-public-methods
+    """
+    Keeps credentials out of what runnerd says: out of its errors, and so out of its log. What a token command or
+    GitHub says goes through scrub() before it goes into an error.
+    """
+
+    MARK = "[REDACTED]"
+
+    @classmethod
+    def scrub(cls, text: str, secrets: Iterable[str] = ()) -> str:
+        """
+        :param text: what a program or GitHub said.
+        :param secrets: what must not show: the token, or what the token command printed. Each of them, and each of its
+            words of 8 characters or more, is scrubbed.
+        :return: the text with each secret, and anything of a credential's form (CREDENTIAL_FORMS), replaced by MARK.
+        """
+        words = {word for secret in secrets for word in (secret.strip(), *secret.split()) if len(word) >= 8}
+        for word in sorted(words, key=len, reverse=True):
+            text = text.replace(word, cls.MARK)
+        return CREDENTIAL_FORMS.sub(cls.MARK, text)
+
+
 class Config:  # pylint: disable=too-many-instance-attributes
     """The host's settings, from a JSON file (see mac.json, windows.json and ec2.json): one attribute per setting."""
 
@@ -958,11 +991,7 @@ class Config:  # pylint: disable=too-many-instance-attributes
         if self.token_command:
             token = self._token_from_command()
         else:
-            try:
-                with open(self.token_file, encoding="utf-8") as token_file:
-                    token = token_file.read().strip()
-            except OSError as error:
-                raise GitHubError(f"could not read the GitHub token: {error}") from error
+            token = self._token_from_file()
         if not token:
             raise GitHubError("the GitHub token is empty")
         if not TOKEN_FORM.fullmatch(token):
@@ -972,6 +1001,25 @@ class Config:  # pylint: disable=too-many-instance-attributes
                 "such as a second line"
             )
         return token
+
+    def _token_from_file(self) -> str:
+        """
+        Reads token_file as UTF-8 text. A file that isn't makes an error that holds nothing of it: UnicodeDecodeError's
+        own repr holds the bytes.
+
+        :return: the file's text, stripped.
+        :raises GitHubError: when the file can't be read, or isn't UTF-8 text.
+        """
+        try:
+            with open(self.token_file, "rb") as token_file:
+                data = token_file.read()
+        except OSError as error:
+            raise GitHubError(f"could not read the GitHub token: {error}") from error
+        try:
+            return data.decode("utf-8").strip()
+        except UnicodeDecodeError:
+            pass
+        raise GitHubError(f"could not read the GitHub token: {self.token_file} isn't UTF-8 text")
 
     def _token_from_command(self) -> str:
         """
@@ -993,11 +1041,9 @@ class Config:  # pylint: disable=too-many-instance-attributes
             ) as process:
                 try:
                     stdout, stderr = process.communicate(timeout=TOKEN_COMMAND_SECONDS)
-                except subprocess.TimeoutExpired as expired:
+                except subprocess.TimeoutExpired:
                     process.kill()
-                    process.wait()
-                    # What it said on standard error until then; its standard output isn't kept.
-                    stderr = expired.stderr if isinstance(expired.stderr, bytes) else b""
+                    stdout, stderr = self._rest_of(process)
                     failure = f"took over {TOKEN_COMMAND_SECONDS} s, and was killed (exit {process.returncode})"
                 else:
                     if process.returncode != 0:
@@ -1010,20 +1056,41 @@ class Config:  # pylint: disable=too-many-instance-attributes
             ) from error
         if failure is not None:
             raise GitHubError(
-                f"could not read the GitHub token: the token command ({program}) {failure}{self._said(stderr)}"
+                f"could not read the GitHub token: the token command ({program}) {failure}{self._said(stderr, stdout)}"
             )
         return stdout.decode("utf-8", errors="replace").strip()
 
     @staticmethod
-    def _said(stderr: bytes) -> str:
+    def _rest_of(process: subprocess.Popen) -> Tuple[bytes, bytes]:
+        """
+        After killing a token command that ran out of time: what it printed, collected for TOKEN_KILL_SECONDS at most.
+        communicate() reads on from where the one that timed out stopped; on Windows that is all there is, as the
+        timeout's exception holds no output there.
+
+        :param process: the killed command.
+        :return: its standard output, which only scrubbing uses, and its standard error.
+        """
+        try:
+            return process.communicate(timeout=TOKEN_KILL_SECONDS)
+        except subprocess.TimeoutExpired as late:
+            # A process the command started still holds its output open: what came until now.
+            process.wait()
+            stdout = late.output if isinstance(late.output, bytes) else b""
+            stderr = late.stderr if isinstance(late.stderr, bytes) else b""
+            return stdout, stderr
+
+    @staticmethod
+    def _said(stderr: bytes, stdout: bytes) -> str:
         """
         :param stderr: a failed token command's standard error.
-        :return: its lines, on one line, cut to their last TOKEN_STDERR_CHARACTERS, after a colon; or that it said
-            nothing.
+        :param stdout: its standard output, which may hold the token: scrubbed out of the standard error, and never in
+            what this returns.
+        :return: its standard error's lines, on one line, scrubbed (see Redaction), then cut to their last
+            TOKEN_STDERR_CHARACTERS, after a colon; or that it said nothing.
         """
-        said = " | ".join(
-            line.strip() for line in stderr.decode("utf-8", errors="replace").splitlines() if line.strip()
-        )
+        printed = stdout.decode("utf-8", errors="replace")
+        lines = stderr.decode("utf-8", errors="replace").splitlines()
+        said = Redaction.scrub(" | ".join(line.strip() for line in lines if line.strip()), [printed])
         if not said:
             return ", with nothing on its standard error"
         if len(said) > TOKEN_STDERR_CHARACTERS:
@@ -1041,6 +1108,21 @@ class GitHub:
         self.registered: Set[str] = set()
 
     def _request(self, method: str, path: str, body: Optional[dict] = None) -> Tuple[int, Optional[dict]]:
+        """
+        Calls GitHub's REST API with the token, read for this call.
+
+        An error says the status and GitHub's answer, or the cause, scrubbed of the token and of anything of a
+        credential's form (see Redaction), and is raised outside urllib's handlers: their exceptions, which may reflect
+        the request's Authorization, are in no traceback.
+
+        :param method: GET, POST or DELETE.
+        :param path: the API path, from /orgs.
+        :param body: the request's JSON body, if any.
+        :return: the status and the answer's JSON (None when it has none); 404 and None for an answer of 404.
+        :raises GitHubError: when the token can't be read, GitHub answers anything but success or 404, the request
+            fails, or the answer isn't JSON.
+        """
+        token = self.config.token()
         data = json.dumps(body).encode() if body is not None else None
         request = urllib.request.Request(
             API_URL + path,
@@ -1048,23 +1130,43 @@ class GitHub:
             method=method,
             headers={
                 "Accept": "application/vnd.github+json",
-                "Authorization": "Bearer " + self.config.token(),
+                "Authorization": "Bearer " + token,
                 "X-GitHub-Api-Version": "2022-11-28",
                 "User-Agent": "runnerd",
             },
         )
+        failure: Optional[str] = None
+        code, payload = 0, b""
         try:
             with urllib.request.urlopen(request, timeout=30) as response:
-                payload = response.read()
-                return response.status, json.loads(payload) if payload else None
+                code, payload = response.status, response.read()
         except urllib.error.HTTPError as error:
             if error.code == 404:
                 return 404, None
-            detail = error.read().decode(errors="replace")
-            raise GitHubError(f"GitHub {method} {path}: {error.code} {detail}") from error
+            failure = f"{error.code} {self._detail(error)}"
         except (OSError, http.client.HTTPException, ValueError) as error:
-            # No network or DNS yet, a timeout, a dropped connection, or a body that isn't JSON.
-            raise GitHubError(f"GitHub {method} {path}: {error}") from error
+            # No network or DNS yet, a timeout, a dropped connection.
+            failure = str(error)
+        if failure is not None:
+            said = Redaction.scrub(failure, [token])[:GITHUB_DETAIL_CHARACTERS]
+            raise GitHubError(f"GitHub {method} {path}: {said}")
+        try:
+            return code, json.loads(payload) if payload else None
+        except ValueError:
+            # What an answer that isn't JSON holds doesn't go into the error.
+            pass
+        raise GitHubError(f"GitHub {method} {path}: the answer isn't JSON")
+
+    @staticmethod
+    def _detail(error: urllib.error.HTTPError) -> str:
+        """
+        :param error: GitHub's answer to a failed request.
+        :return: its body, as text; nothing if it can't be read.
+        """
+        try:
+            return error.read().decode(errors="replace")
+        except (OSError, http.client.HTTPException):
+            return ""
 
     def jit_config(self, name: str) -> Tuple[int, str]:
         """Registers a one-job runner; returns its ID and the encoded configuration run.sh takes."""
