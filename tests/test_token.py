@@ -117,7 +117,7 @@ def test_a_command_that_runs_out_of_time_is_killed(token_config, monkeypatch) ->
 def test_a_missing_command(config_path) -> None:
     """A command that isn't there: the error names it."""
     config = Config(config_path(token_command=["/nonexistent/ih-github", "runner-app-token"], token_file=None))
-    with pytest.raises(GitHubError, match=r"could not run the token command \(/nonexistent/ih-github\)"):
+    with pytest.raises(GitHubError, match=r"the token command \(/nonexistent/ih-github\) could not start: "):
         config.token()
 
 
@@ -127,7 +127,9 @@ def test_empty_output(token_config) -> None:
         token_config("print('  ')").token()
 
 
-@pytest.mark.parametrize("printed", [TOKEN + "\\nwarning: a newer version is out", TOKEN + " " + TOKEN, TOKEN + "\\x07"])
+@pytest.mark.parametrize(
+    "printed", [TOKEN + "\\nwarning: a newer version is out", TOKEN + " " + TOKEN, TOKEN + "\\x07"]
+)
 def test_output_that_isnt_one_token_is_refused_without_being_repeated(token_config, printed: str) -> None:
     """
     A command whose output holds more than a token (a second line, a space, a control character) gives no token: such
@@ -148,7 +150,7 @@ def test_token_command_is_checked_at_load(config_path, token_command) -> None:
         Config(config_path(token_command=token_command, token_file=None))
 
 
-def test_the_token_reaches_no_log_when_the_command_fails(cli, config_path, caplog, monkeypatch) -> None:
+def test_the_token_reaches_no_log_when_the_command_fails(cli, config_path, caplog) -> None:
     """
     A slot whose token command fails logs the failure, with its traceback, and tries again: no log record, at any
     level, holds the token the command printed.

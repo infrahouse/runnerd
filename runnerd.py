@@ -495,6 +495,15 @@ RECOVER_POLL_SECONDS = 10
 # Windows, at startup: how long multipassd gets to answer one multipass list before runnerd recovers it at once (see
 # Multipass.recover_if_not_answering).
 STARTUP_CHECK_SECONDS = 60
+# token_command gets this long (see Config.token); past it, it's killed, and the slot retries, as for any GitHubError.
+# ih-github runner-app-token signs in KMS and asks GitHub for the token: a second or two. 60 s leaves room for a slow
+# start, or a call that's retried once, and is no more than a failed call costs a slot: it retries in RETRY_SECONDS.
+TOKEN_COMMAND_SECONDS = 60
+# How much of a failed token command's standard error the error carries, from its end: ih-github prints one line.
+TOKEN_STDERR_CHARACTERS = 500
+# A token: printable ASCII, no whitespace. Anything more (a second line, say) would go into a request's header, and
+# http.client's error for a header it can't send repeats the header.
+TOKEN_FORM = re.compile(r"[!-~]+")
 POWERSHELL = r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe"
 # Linux: nft, which lists the kernel's ruleset for SlotRules, and the seconds it gets.
 NFT = "/usr/sbin/nft"
@@ -828,6 +837,7 @@ class Config:  # pylint: disable=too-many-instance-attributes
         self.cloud_init: str = os.path.join(here, raw.get("cloud_init", "base.yaml"))
         self.labels: List[str] = list(raw["labels"])
         self.runner_group_id: int = int(raw.get("runner_group_id", 1))
+        # The program that prints the token, and its arguments: run for every GitHub request (see token()).
         self.token_command: Optional[List[str]] = raw.get("token_command")
         self.token_file: Optional[str] = raw.get("token_file")
         self.require_ac_power: bool = bool(raw.get("require_ac_power", False))
@@ -845,6 +855,15 @@ class Config:  # pylint: disable=too-many-instance-attributes
             raise ValueError("slots must be at least 1")
         if not self.labels:
             raise ValueError("labels must name at least one label")
+        if self.token_command is not None and not (
+            isinstance(self.token_command, list)
+            and self.token_command
+            and all(isinstance(arg, str) for arg in self.token_command)
+            and self.token_command[0]
+        ):
+            raise ValueError(
+                "token_command is a list of strings: the program that prints the token, then its arguments"
+            )
         if bool(self.token_command) == bool(self.token_file):
             raise ValueError("set exactly one of token_command and token_file")
         if self.reset not in ("snapshot", "relaunch"):
@@ -858,23 +877,87 @@ class Config:  # pylint: disable=too-many-instance-attributes
 
     def token(self) -> str:
         """
-        Reads the token every time, so that a rotated one is picked up without a restart.
+        Reads the token every time, so that a rotated one is picked up without a restart: what token_command prints (see
+        _token_from_command), or token_file's text.
 
         :return: the GitHub token.
-        :raises GitHubError: when token_command fails, token_file can't be read, or the token is empty.
+        :raises GitHubError: when token_command fails or runs out of time, token_file can't be read, or what either
+            gives is empty or isn't one token. No such error holds the token, or anything token_command printed.
         """
-        try:
-            if self.token_command:
-                result = subprocess.run(self.token_command, check=True, capture_output=True, text=True)
-                token = result.stdout.strip()
-            else:
+        if self.token_command:
+            token = self._token_from_command()
+        else:
+            try:
                 with open(self.token_file, encoding="utf-8") as token_file:
                     token = token_file.read().strip()
-        except (OSError, subprocess.CalledProcessError) as error:
-            raise GitHubError(f"could not read the GitHub token: {error}") from error
+            except OSError as error:
+                raise GitHubError(f"could not read the GitHub token: {error}") from error
         if not token:
             raise GitHubError("the GitHub token is empty")
+        if not TOKEN_FORM.fullmatch(token):
+            # Not repeated: it may be the token with something else, a warning on a second line, say.
+            raise GitHubError(
+                "what was read as the GitHub token isn't a token: it holds whitespace or a character no token has, "
+                "such as a second line"
+            )
         return token
+
+    def _token_from_command(self) -> str:
+        """
+        Runs token_command, with no standard input, for TOKEN_COMMAND_SECONDS at most.
+
+        Its standard output is the token's, and goes nowhere else: no error carries it, and the error is raised outside
+        the handlers of subprocess's own exceptions, so that no traceback shows them: TimeoutExpired holds the output
+        so far. A failure, or a timeout, names the exit code and carries the end of the command's standard error.
+
+        :return: what the command printed, stripped.
+        :raises GitHubError: when the command can't start, exits non-zero, or runs out of time and is killed.
+        """
+        program = self.token_command[0]
+        stdout, stderr = b"", b""
+        failure: Optional[str] = None
+        try:
+            with subprocess.Popen(
+                self.token_command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE
+            ) as process:
+                try:
+                    stdout, stderr = process.communicate(timeout=TOKEN_COMMAND_SECONDS)
+                except subprocess.TimeoutExpired as expired:
+                    process.kill()
+                    process.wait()
+                    # What it said on standard error until then; its standard output isn't kept.
+                    stderr = expired.stderr if isinstance(expired.stderr, bytes) else b""
+                    failure = f"took over {TOKEN_COMMAND_SECONDS} s, and was killed (exit {process.returncode})"
+                else:
+                    if process.returncode != 0:
+                        failure = f"exited {process.returncode}"
+        except OSError as error:
+            # Nothing ran: no output to keep out of it.
+            raise GitHubError(
+                f"could not read the GitHub token: the token command ({program}) could not start: "
+                f"{error.strerror or error}"
+            ) from error
+        if failure is not None:
+            raise GitHubError(
+                f"could not read the GitHub token: the token command ({program}) {failure}{self._said(stderr)}"
+            )
+        return stdout.decode("utf-8", errors="replace").strip()
+
+    @staticmethod
+    def _said(stderr: bytes) -> str:
+        """
+        :param stderr: a failed token command's standard error.
+        :return: its lines, on one line, cut to their last TOKEN_STDERR_CHARACTERS, after a colon; or that it said
+            nothing.
+        """
+        said = " | ".join(
+            line.strip() for line in stderr.decode("utf-8", errors="replace").splitlines() if line.strip()
+        )
+        if not said:
+            return ", with nothing on its standard error"
+        if len(said) > TOKEN_STDERR_CHARACTERS:
+            said = "..." + said[-TOKEN_STDERR_CHARACTERS:]
+        return f": {said}"
 
 
 class GitHub:
