@@ -596,11 +596,14 @@ TOKEN_STDERR_CHARACTERS = 500
 TOKEN_FORM = re.compile(r"[!-~]+")
 # After killing a token command that ran out of time: how long runnerd waits for the rest of its standard error.
 TOKEN_KILL_SECONDS = 5
-# What a credential looks like, for Redaction: GitHub's tokens (ghp_, gho_, ghu_, ghs_, ghr_, github_pat_, and an
-# installation token's older v1. form), a JWT such as a GitHub App's, and whatever follows Bearer.
+# What a credential looks like, for Redaction, wherever it starts, after a letter or an underscore too: GitHub's tokens
+# (ghp_, gho_, ghu_, ghs_, ghr_ and github_pat_ with all that follows of base64url and dots, a stateless installation
+# token's ghs_<id>_<header>.<payload>.<signature> among them; an installation token's older v1. form), a JWT such as a
+# GitHub App's, and whatever follows Bearer.
 CREDENTIAL_FORMS = re.compile(
-    r"\b(?:gh[pousr]_[A-Za-z0-9_]{16,}|github_pat_[A-Za-z0-9_]{16,}|v1\.[0-9a-f]{40})"
-    r"|\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+"
+    r"(?:gh[pousr]_|github_pat_)[A-Za-z0-9_.-]{16,}"
+    r"|v1\.[0-9a-f]{40}"
+    r"|eyJ[A-Za-z0-9_-]*\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]*"
     r"|(?i:bearer)\s+[!-~]+"
 )
 # How much of GitHub's answer to a failed request an error carries.
