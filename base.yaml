@@ -1,9 +1,11 @@
 #cloud-config
 # A runner slot: Ubuntu 24.04 (noble) with Docker CE and the GitHub Actions runner, nothing registered.
 #
-# runnerd launches each slot from this file once (runnerd.py build), stops it, and snapshots it as "clean". Before
+# runnerd launches each slot from this file once (runnerd.py build), adds what the host's config names (packages,
+# apt repositories, images to pre-pull: see the README's Configuration), stops it, and snapshots it as "clean". Before
 # every job it restores that snapshot and boots the slot cold, so a job never sees what an earlier one left behind.
-# Change this file, then run `runnerd.py build --force` to rebuild the slots from it.
+# This file holds what every pool's slots have; a pool's own contents go in its config. Change this file, then run
+# `runnerd.py build --force` to rebuild the slots from it.
 
 # UTC, as on GitHub's and the organization's runners: Multipass gives an instance the host's time zone, and code
 # that mixes local and UTC dates then fails only here, and only part of the day.
@@ -66,9 +68,6 @@ write_files:
       # Docker's release signing key.
       DOCKER_KEY_FINGERPRINT=9DC858229FC7DD38854AE2D88D81803C0EBFCD88
 
-      # Images the jobs this pool takes pull every time: in the snapshot, they cost a job nothing.
-      PREPULL_IMAGES="postgres:18"
-
       arch=$(dpkg --print-architecture)
       case "$arch" in
           amd64) runner_arch=x64; runner_sha256=$RUNNER_SHA256_X64 ;;
@@ -114,10 +113,6 @@ write_files:
       install -d -o runner -g runner /home/runner/.aws
       printf '[default]\nregion = us-west-1\n' > /home/runner/.aws/config
       chown runner:runner /home/runner/.aws/config
-
-      for image in $PREPULL_IMAGES; do
-          docker pull "$image"
-      done
 
       install -d /var/lib/runner-slot
       echo "$RUNNER_VERSION" > /var/lib/runner-slot/ready

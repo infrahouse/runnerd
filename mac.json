@@ -9,5 +9,6 @@
   "labels": ["ci", "ephemeral", "ARM64", "location:home", "host:mac"],
   "token_command": ["/usr/bin/security", "find-generic-password", "-s", "runnerd-github-token", "-w"],
   "require_ac_power": true,
-  "reset": "snapshot"
+  "reset": "snapshot",
+  "prepull_images": ["postgres:18"]
 }

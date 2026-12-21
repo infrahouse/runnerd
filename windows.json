@@ -21,5 +21,8 @@
   ],
   "token_file": "C:\\ProgramData\\runnerd\\github-token",
   "require_ac_power": false,
-  "reset": "snapshot"
+  "reset": "snapshot",
+  "prepull_images": [
+    "postgres:18"
+  ]
 }
