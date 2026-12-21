@@ -2,6 +2,7 @@
 
 import json
 import pathlib
+import re
 from typing import Callable
 
 import pytest
@@ -44,17 +45,90 @@ def test_example_configs_load(example: str) -> None:
 def test_ec2_example() -> None:
     """
     ec2.json, the example for an EC2 host: 3 slots of 2 vCPUs and 4G, which is what EC2 ran on m7i-flex.xlarge; the
-    labels of a pool that takes over the jobs of runners registered the usual way; the token in a file that is root's;
-    and base.yaml by its full path, under root's home, where the Multipass snap can read it.
+    labels of a pool that takes over the jobs of runners registered the usual way; the runner App's token from
+    ih-github, with placeholders for the App's ID and its key's ARN; and base.yaml by its full path, under root's home,
+    where the Multipass snap can read it.
     """
     config = Config(str(REPOSITORY / "ec2.json"))
     assert (config.slots, config.cpus, config.memory, config.image) == (3, 2, "4G", "noble")
     assert config.labels == ["self-hosted", "Linux", "X64", "noble", "ci"]
     assert config.multipass == "/snap/bin/multipass"
-    assert (config.token_file, config.token_command) == ("/etc/runnerd/github-token", None)
+    assert config.token_file is None
+    assert config.token_command == [
+        "/usr/local/bin/ih-github",
+        "runner-app-token",
+        "--app-id",
+        "<github_app_id>",
+        "--kms-key-arn",
+        "<github_app_kms_key_arn>",
+        "--org",
+        config.org,
+    ]
     assert config.reset == "snapshot"
     raw = json.loads((REPOSITORY / "ec2.json").read_text(encoding="utf-8"))
     assert raw["cloud_init"] == "/root/runnerd/base.yaml"
+
+
+def test_ec2_example_contents() -> None:
+    """
+    ec2.json's slots get what InfraHouse's runners in AWS have beyond base.yaml, but infrahouse-puppet-data (the host's
+    own Puppet data): Ubuntu's packages, and the release repository's, with the repository and its key's fingerprint.
+    It pre-pulls no image: the rollout's canary decides which.
+    """
+    contents = Config(str(REPOSITORY / "ec2.json")).contents
+    assert contents.packages == [
+        "debhelper",
+        "devscripts",
+        "golang",
+        "net-tools",
+        "nodejs",
+        "python3-virtualenv",
+        "reprepro",
+        "s3fs",
+        "skeema",
+        "sysstat",
+        "yamllint",
+        "awscli",
+        "infrahouse-toolkit",
+        "osv-scanner",
+        "packer",
+        "trivy",
+    ]
+    assert "infrahouse-puppet-data" not in contents.packages
+    assert [repository._asdict() for repository in contents.apt_repositories] == [
+        {
+            "name": "infrahouse-release",
+            "url": "https://release-noble.infrahouse.com/",
+            "suite": "noble",
+            "components": ["main"],
+            "key_url": "https://release-noble.infrahouse.com/DEB-GPG-KEY-release-noble.infrahouse.com",
+            "key_fingerprint": "F251F649638B680236DCF9BB8FF1CE88CA0D5F6D",
+        }
+    ]
+    assert contents.prepull_images == []
+
+
+@pytest.mark.parametrize("example", ["mac.json", "windows.json"])
+def test_workstation_examples_prepull_postgres(example: str) -> None:
+    """The workstation examples pre-pull postgres:18, as base.yaml did before the contents were the config's."""
+    contents = Config(str(REPOSITORY / example)).contents
+    assert contents.prepull_images == ["postgres:18"]
+    assert (contents.packages, contents.apt_repositories) == ([], [])
+
+
+@pytest.mark.parametrize("example", ["mac.json", "windows.json", "ec2.json"])
+def test_no_example_names_an_app_or_an_account(example: str) -> None:
+    """No example config holds a GitHub App's ID, an AWS account's ID or an ARN: a run of 7 digits or more."""
+    text = (REPOSITORY / example).read_text(encoding="utf-8")
+    assert not re.search(r"[0-9]{7,}", text)
+    assert "arn:aws" not in text
+
+
+def test_base_yaml_keeps_no_pool_contents() -> None:
+    """base.yaml pre-pulls no image any more: the config names them. It still writes the AWS SDKs' region."""
+    text = (REPOSITORY / "base.yaml").read_text(encoding="utf-8")
+    assert "PREPULL_IMAGES" not in text and "docker pull" not in text and "postgres" not in text
+    assert "printf '[default]\\nregion = us-west-1\\n' > /home/runner/.aws/config" in text
 
 
 def test_base_yaml_sets_utc() -> None:
