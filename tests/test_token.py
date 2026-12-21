@@ -266,36 +266,47 @@ def test_a_command_that_runs_out_of_time_and_echoes_the_token(
     assert TOKEN not in StandIn.everything_said(raised.value)
 
 
-class NoPartialOutput(subprocess.Popen):
-    """Popen whose communicate() times out as on Windows: the TimeoutExpired carries none of the output so far."""
-
-    def communicate(self, *args: object, **kwargs: object) -> Tuple[object, object]:
-        """
-        :return: what Popen.communicate returns.
-        :raises subprocess.TimeoutExpired: without output or stderr, when the real one times out.
-        """
-        try:
-            return super().communicate(*args, **kwargs)
-        except subprocess.TimeoutExpired as expired:
-            raise subprocess.TimeoutExpired(self.args, expired.timeout) from None
+# What a stand-in token command runs to start a child that inherits its standard output and error, and outlives the
+# test's time limits.
+CHILD = "import subprocess; subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(6)'])"
 
 
-def test_a_timeout_without_partial_output_still_says_what_the_command_said(
+def test_a_child_that_holds_the_pipes_doesnt_hold_up_the_timeout(
     token_config: Callable[[str], Config], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """
-    On Windows a timeout's exception holds no output: runnerd still collects the command's standard error once it has
-    killed it, within a bound, and says it.
+    A command that says something on its standard error, starts a child that inherits both of its pipes and outlives
+    both time limits, and hangs: runnerd kills it and gives up on its pipes within TOKEN_COMMAND_SECONDS and
+    TOKEN_KILL_SECONDS, and still says what it had said, without the token it printed.
     """
     monkeypatch.setattr(runnerd, "TOKEN_COMMAND_SECONDS", 1)
-    monkeypatch.setattr(runnerd.subprocess, "Popen", NoPartialOutput)
+    monkeypatch.setattr(runnerd, "TOKEN_KILL_SECONDS", 1)
     config = token_config(
-        f"print({TOKEN!r}); sys.stdout.flush(); print('Error: waiting for KMS', file=sys.stderr); "
-        "sys.stderr.flush(); time.sleep(60)"
+        f"print({TOKEN!r}); print('Error: waiting for KMS', file=sys.stderr); sys.stdout.flush(); sys.stderr.flush(); "
+        f"{CHILD}; time.sleep(60)"
     )
+    started = time.monotonic()
     with pytest.raises(GitHubError) as raised:
         config.token()
+    assert time.monotonic() - started < 4
+    assert "took over 1 s, and was killed (exit " in str(raised.value)
     assert str(raised.value).endswith(": Error: waiting for KMS")
+    assert TOKEN not in StandIn.everything_said(raised.value)
+
+
+def test_a_command_that_exits_while_a_child_holds_its_output_gives_no_token(
+    token_config: Callable[[str], Config], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """
+    A command that prints a token and exits 0 while a child it started still holds its standard output: runnerd can't
+    know the output is whole, gives up on it after TOKEN_KILL_SECONDS, and fails, without the token.
+    """
+    monkeypatch.setattr(runnerd, "TOKEN_KILL_SECONDS", 1)
+    config = token_config(f"print({TOKEN!r}); sys.stdout.flush(); {CHILD}; sys.exit(0)")
+    started = time.monotonic()
+    with pytest.raises(GitHubError, match="exited 0, but a process it started still holds its output open") as raised:
+        config.token()
+    assert time.monotonic() - started < 4
     assert TOKEN not in StandIn.everything_said(raised.value)
 
 
