@@ -541,3 +541,35 @@ def test_the_host_error_keeps_what_failed(slot: Slot, document: dict, kept: List
         contents.install(FakeMultipass(said), "mac-1", 600)
     for text in kept:
         assert text in str(raised.value)
+
+
+@pytest.mark.parametrize(
+    "first, second",
+    [
+        # Two long URLs that differ only at their end, past where an error cuts a line.
+        ("https://example.com/" + "a/" * 110 + "first/", "https://example.com/" + "a/" * 110 + "second/"),
+        # One URL the beginning of the other.
+        ("https://example.com/", "https://example.com/second/"),
+    ],
+)
+def test_the_repository_that_doesnt_answer_is_named_whatever_its_urls_length(
+    slot: Slot, first: str, second: str
+) -> None:
+    """
+    apt-get update fails for one of two repositories whose URLs share their beginning: the script names that one, and
+    only that one, from apt's whole error lines, before it cuts them for the error it prints.
+    """
+    repositories = [
+        {**RELEASE, "name": "first", "url": first},
+        {**RELEASE, "name": "second", "url": second},
+    ]
+    said = (
+        f"Hit:1 {first.rstrip('/')} noble InRelease\\n"
+        f"Err:2 {second.rstrip('/')} noble InRelease\\n"
+        f"E: Failed to fetch {second}dists/noble/InRelease  Could not resolve 'example.com'\\n"
+    )
+    result = slot.run({"apt_repositories": repositories}, APT_UPDATE_EXITS="100", APT_UPDATE_SAYS=said)
+    assert result.returncode == 1
+    cause = Slot.last_line(result.stderr)
+    assert cause.startswith("runnerd-slot-contents: apt-get update failed for repository second: apt-get exited 100: ")
+    assert "repository first" not in cause
