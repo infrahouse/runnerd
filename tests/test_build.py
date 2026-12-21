@@ -197,10 +197,11 @@ def fixture_slots(cli: FakeMultipassCLI, monkeypatch: pytest.MonkeyPatch) -> Fak
 
 
 @pytest.mark.parametrize("hang", ["hang", "multipass timeout", "cloud-init hangs"])
-def test_a_hung_launch_is_built_again_alone_once_the_others_are_done(slots, cli, config_path, caplog, hang):
+def test_a_hung_launch_is_launched_again_alone_once_the_others_have_launched(slots, cli, config_path, caplog, hang):
     """
     A slot whose launch hangs (runnerd kills it, multipass gives up at its own --timeout, or cloud-init never finishes)
-    is deleted, and launched again only once the other slot is built: alone, and then built.
+    is deleted, and launched again only once the other slot has launched, and before it does anything more: alone,
+    while no other slot launches or installs anything. Then both are stopped and snapshotted.
     """
     slots.plan("mac-2", hang)
     with caplog.at_level(logging.INFO, logger="runnerd"):
@@ -209,20 +210,22 @@ def test_a_hung_launch_is_built_again_alone_once_the_others_are_done(slots, cli,
     assert slots.launches()[2:] == ["mac-2"]
     second_launch = [number for number, call in enumerate(cli.calls) if call[0] == "launch" and "mac-2" in call][1]
     assert slots.index("delete", "--purge", "mac-2") < second_launch
-    assert slots.index("snapshot", "mac-1", "--name", "clean") < second_launch
+    assert slots.index("exec", "mac-1", "--", "test", "-f", runnerd.READY_MARKER) < second_launch
+    assert second_launch < slots.index("stop", "mac-1") < slots.index("snapshot", "mac-1", "--name", "clean")
     assert cli.instances == {"mac-1": "Stopped", "mac-2": "Stopped"}
     assert "[mac-2] the launch hung" in caplog.text
-    assert "building mac-2 again, now that the other slots are done" in caplog.text
+    assert "launching mac-2 again, now that the other slots have launched" in caplog.text
 
 
-def test_slots_that_hung_together_are_built_again_together(slots, config_path):
-    """Two slots whose launch hung are built again together, once the third one is built."""
+def test_slots_that_hung_together_are_launched_again_together(slots, config_path):
+    """Two slots whose launch hung are launched again together, once the third one has launched and before it stops."""
     slots.plan("mac-2", "hang")
     slots.plan("mac-3", "hang")
     assert slots.build(config_path(slots=3)) == 0
     assert sorted(slots.launches()[3:]) == ["mac-2", "mac-3"]
     launches = [number for number, call in enumerate(slots.cli.calls) if call[0] == "launch"]
-    assert slots.index("snapshot", "mac-1", "--name", "clean") < launches[3]
+    assert slots.index("exec", "mac-1", "--", "test", "-f", runnerd.READY_MARKER) < launches[3]
+    assert launches[4] < slots.index("stop", "mac-1")
 
 
 def test_a_second_hang_fails_the_build_and_names_the_slot(slots, cli, config_path, caplog):
