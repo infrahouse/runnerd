@@ -158,6 +158,14 @@ class Slot:
         """
         return self.apt / "keyrings" / "runnerd-infrahouse-release.gpg"
 
+    @staticmethod
+    def last_line(said: str) -> str:
+        """
+        :param said: a program's standard error.
+        :return: its last line, which says what failed.
+        """
+        return said.strip().splitlines()[-1]
+
     def source(self) -> pathlib.Path:
         """
         :return: the release repository's source, where the script puts it.
@@ -171,14 +179,6 @@ def fixture_slot(tmp_path: pathlib.Path) -> Slot:
     :return: a slot's /etc/apt and the stand-ins, in tmp_path.
     """
     return Slot(tmp_path)
-
-
-def last_line(said: str) -> str:
-    """
-    :param said: a program's standard error.
-    :return: its last line, which says what failed.
-    """
-    return said.strip().splitlines()[-1]
 
 
 def test_a_key_whose_fingerprint_matches_is_trusted_for_its_source_alone(slot: Slot) -> None:
@@ -228,7 +228,9 @@ def test_a_key_whose_fingerprint_matches_is_trusted_for_its_source_alone(slot: S
         ([], None, "none"),
     ],
 )
-def test_a_key_whose_fingerprint_doesnt_match_fails_before_apt_trusts_it(slot, primaries, subkeys, found) -> None:
+def test_a_key_whose_fingerprint_doesnt_match_fails_before_apt_trusts_it(
+    slot: Slot, primaries: List[str], subkeys: Optional[Dict[str, str]], found: str
+) -> None:
     """
     A key file whose one primary key isn't the config's fails the script, which names the repository, the key's URL
     and both fingerprints. Nothing is trusted: no keyring, no source, no apt, no docker.
@@ -236,7 +238,7 @@ def test_a_key_whose_fingerprint_doesnt_match_fails_before_apt_trusts_it(slot, p
     slot.keys(*primaries, subkeys=subkeys)
     result = slot.run(CONTENTS)
     assert result.returncode == 1
-    assert last_line(result.stderr) == (
+    assert Slot.last_line(result.stderr) == (
         f"runnerd-slot-contents: repository infrahouse-release: its key from {RELEASE['key_url']} has fingerprint "
         f"{found}, not {FINGERPRINT} as the config says"
     )
@@ -248,7 +250,7 @@ def test_a_key_that_doesnt_download_names_the_repository(slot: Slot) -> None:
     """A key that doesn't download fails the script, which names the repository, the key's URL and curl's error."""
     result = slot.run(CONTENTS, CURL_FAILS="1")
     assert result.returncode == 1
-    assert last_line(result.stderr) == (
+    assert Slot.last_line(result.stderr) == (
         f"runnerd-slot-contents: repository infrahouse-release: its key didn't download from {RELEASE['key_url']} "
         "(curl exited 6): curl: (6) Could not resolve host: release-noble.infrahouse.com"
     )
@@ -267,7 +269,7 @@ def test_a_repository_that_doesnt_answer_is_named(slot: Slot) -> None:
     )
     result = slot.run(CONTENTS, APT_UPDATE_EXITS="100", APT_UPDATE_SAYS=said)
     assert result.returncode == 1
-    cause = last_line(result.stderr)
+    cause = Slot.last_line(result.stderr)
     assert cause.startswith(
         "runnerd-slot-contents: apt-get update failed for repository infrahouse-release "
         "(https://release-noble.infrahouse.com/) (apt-get exited 100): "
@@ -282,7 +284,7 @@ def test_a_package_apt_doesnt_know_is_named(slot: Slot) -> None:
     said = "Reading package lists...\\nBuilding dependency tree...\\nE: Unable to locate package nosuchpackage\\n"
     result = slot.run({"packages": ["golang", "nosuchpackage"]}, APT_INSTALL_EXITS="100", APT_INSTALL_SAYS=said)
     assert result.returncode == 1
-    assert last_line(result.stderr) == (
+    assert Slot.last_line(result.stderr) == (
         "runnerd-slot-contents: apt-get install failed for the packages golang, nosuchpackage (apt-get exited 100): "
         "E: Unable to locate package nosuchpackage"
     )
@@ -294,7 +296,7 @@ def test_an_image_that_doesnt_pull_is_named(slot: Slot) -> None:
     image = CONTENTS["prepull_images"][1]
     result = slot.run(CONTENTS, DOCKER_FAILS=image)
     assert result.returncode == 1
-    assert last_line(result.stderr) == (
+    assert Slot.last_line(result.stderr) == (
         f"runnerd-slot-contents: image {image} didn't pull (docker exited 1): "
         "Error response from daemon: manifest unknown"
     )
@@ -341,7 +343,7 @@ def test_the_script_checks_the_values_again(slot: Slot, document: object) -> Non
     """
     result = slot.run(document)
     assert result.returncode == 1
-    assert last_line(result.stderr).startswith("runnerd-slot-contents: ")
+    assert Slot.last_line(result.stderr).startswith("runnerd-slot-contents: ")
     assert slot.programs() == []
     assert not (slot.directory / "PWNED").exists() and not pathlib.Path("PWNED").exists()
     assert not list((slot.apt / "keyrings").iterdir()) and not list((slot.apt / "sources.list.d").iterdir())

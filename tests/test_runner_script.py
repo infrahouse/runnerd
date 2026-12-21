@@ -17,16 +17,20 @@ from runnerd import BOOT_ID_PATH, RUNNER_SCRIPT
 pytestmark = pytest.mark.skipif(sys.platform == "win32", reason="runs the slot's bash script, with /bin/bash and pgrep")
 
 
-def gnu_tail() -> bool:
-    """
-    :return: whether this host's tail has GNU's --pid, as the slots' tail has (Ubuntu's coreutils). A Mac's tail,
-        BSD's, hasn't: there, the script's run mode can't follow the runner's output.
-    """
-    try:
-        probe = subprocess.run(["tail", "-n", "0", "--pid=1", os.devnull], capture_output=True, check=False)
-    except OSError:
-        return False
-    return probe.returncode == 0
+class Tail:  # pylint: disable=too-few-public-methods
+    """This host's tail, which the script's run mode follows the runner's output with."""
+
+    @staticmethod
+    def has_pid() -> bool:
+        """
+        :return: whether it has GNU's --pid, as the slots' tail has (Ubuntu's coreutils). A Mac's tail, BSD's,
+            hasn't: there, the script's run mode can't follow the runner's output.
+        """
+        try:
+            probe = subprocess.run(["tail", "-n", "0", "--pid=1", os.devnull], capture_output=True, check=False)
+        except OSError:
+            return False
+        return probe.returncode == 0
 
 
 # The boot ID run_script's slot has booted with, in tmp_path/boot_id: not /proc's, which a Mac doesn't have.
@@ -147,7 +151,7 @@ def fixture_run_sh_that_exits(tmp_path: pathlib.Path) -> None:
     (tmp_path / "actions-runner" / "run.sh").write_text('echo "started with $*"\n', encoding="utf-8")
 
 
-@pytest.mark.skipif(not gnu_tail(), reason="run follows the runner's output with GNU tail --pid, as in a slot")
+@pytest.mark.skipif(not Tail.has_pid(), reason="run follows the runner's output with GNU tail --pid, as in a slot")
 @pytest.mark.usefixtures("run_sh_that_exits")
 def test_script_runs_the_runner_in_the_boot_runnerd_read(tmp_path):
     """

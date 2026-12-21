@@ -10,7 +10,7 @@ import logging
 import math
 import pathlib
 import threading
-from typing import List
+from typing import Callable, List, Tuple
 
 import pytest
 from conftest import FakeMultipassCLI
@@ -55,29 +55,33 @@ CONTENTS = {
 }
 
 
-def repository(**changes) -> dict:
-    """
-    :param changes: keys to change in RELEASE; None removes one.
-    :return: a repository, as the config has it.
-    """
-    return {key: value for key, value in {**RELEASE, **changes}.items() if value is not None}
+class Release:  # pylint: disable=too-few-public-methods
+    """InfraHouse's release repository, as ec2.json names it, and the same with keys changed."""
+
+    @staticmethod
+    def changed(**changes: object) -> dict:
+        """
+        :param changes: keys to change in RELEASE; None removes one.
+        :return: a repository, as the config has it.
+        """
+        return {key: value for key, value in {**RELEASE, **changes}.items() if value is not None}
 
 
-def test_without_the_keys_nothing_is_added(config_path) -> None:
+def test_without_the_keys_nothing_is_added(config_path: Callable[..., str]) -> None:
     """A config that names no contents adds nothing to base.yaml's slot."""
     contents = Config(config_path()).contents
     assert contents.empty
     assert (contents.apt_repositories, contents.packages, contents.prepull_images) == ([], [], [])
 
 
-def test_empty_lists_add_nothing(config_path) -> None:
+def test_empty_lists_add_nothing(config_path: Callable[..., str]) -> None:
     """Empty lists are the same as no keys."""
     assert Config(config_path(apt_repositories=[], packages=[], prepull_images=[])).contents.empty
 
 
-def test_each_key_is_read(config_path) -> None:
+def test_each_key_is_read(config_path: Callable[..., str]) -> None:
     """Each key's values come through as the config has them; a fingerprint in lowercase is taken in uppercase."""
-    lowercase = repository(key_fingerprint=RELEASE["key_fingerprint"].lower())
+    lowercase = Release.changed(key_fingerprint=RELEASE["key_fingerprint"].lower())
     contents = Config(config_path(**{**CONTENTS, "apt_repositories": [lowercase]})).contents
     assert not contents.empty
     assert contents.packages == CONTENTS["packages"]
@@ -93,9 +97,9 @@ def test_each_key_is_read(config_path) -> None:
         "0123456789abcdef0123456789ABCDEF01234567",
     ],
 )
-def test_full_fingerprints(config_path, fingerprint: str) -> None:
+def test_full_fingerprints(config_path: Callable[..., str], fingerprint: str) -> None:
     """A full fingerprint is 40 hex digits, or 64 for the newer keys, in either case."""
-    contents = Config(config_path(apt_repositories=[repository(key_fingerprint=fingerprint)])).contents
+    contents = Config(config_path(apt_repositories=[Release.changed(key_fingerprint=fingerprint)])).contents
     assert contents.apt_repositories[0].key_fingerprint == fingerprint.upper()
 
 
@@ -110,7 +114,7 @@ def test_full_fingerprints(config_path, fingerprint: str) -> None:
         "postgres@sha256:" + "a" * 64,
     ],
 )
-def test_image_references(config_path, image: str) -> None:
+def test_image_references(config_path: Callable[..., str], image: str) -> None:
     """An image is a reference docker pull takes: a name, with a registry, a tag or a digest."""
     assert Config(config_path(prepull_images=[image])).contents.prepull_images == [image]
 
@@ -125,10 +129,10 @@ def test_image_references(config_path, image: str) -> None:
         ({"prepull_images": [["postgres:18"]]}, "prepull_images is a list of images"),
         ({"apt_repositories": RELEASE}, "apt_repositories is a list of repositories"),
         ({"apt_repositories": ["https://release-noble.infrahouse.com/"]}, "apt_repositories is a list of repositories"),
-        ({"apt_repositories": [repository(components="main")]}, "components is a list"),
-        ({"apt_repositories": [repository(suite=["noble"])]}, "suite"),
-        ({"apt_repositories": [repository(key_fingerprint=None)]}, "missing key_fingerprint"),
-        ({"apt_repositories": [repository(keyring="/etc/apt/trusted.gpg")]}, "doesn't take: keyring"),
+        ({"apt_repositories": [Release.changed(components="main")]}, "components is a list"),
+        ({"apt_repositories": [Release.changed(suite=["noble"])]}, "suite"),
+        ({"apt_repositories": [Release.changed(key_fingerprint=None)]}, "missing key_fingerprint"),
+        ({"apt_repositories": [Release.changed(keyring="/etc/apt/trusted.gpg")]}, "doesn't take: keyring"),
         # Package names: Debian's form, nothing a shell or apt would read as more.
         ({"packages": ["golang go"]}, "'golang go' isn't a Debian package name"),
         ({"packages": ["golang;reboot"]}, "isn't a Debian package name"),
@@ -144,39 +148,49 @@ def test_image_references(config_path, image: str) -> None:
         ({"prepull_images": ["--all-tags"]}, "isn't an image"),
         ({"prepull_images": ["a" * 256]}, "isn't an image"),
         # Fingerprints: the full one, nothing shorter.
-        ({"apt_repositories": [repository(key_fingerprint="8FF1CE88CA0D5F6D")]}, "isn't a full fingerprint"),
-        ({"apt_repositories": [repository(key_fingerprint="F251F649638B680236DCF9BB8FF1CE88CA0D5F6")]}, "full"),
-        ({"apt_repositories": [repository(key_fingerprint="G251F649638B680236DCF9BB8FF1CE88CA0D5F6D")]}, "full"),
+        ({"apt_repositories": [Release.changed(key_fingerprint="8FF1CE88CA0D5F6D")]}, "isn't a full fingerprint"),
+        ({"apt_repositories": [Release.changed(key_fingerprint="F251F649638B680236DCF9BB8FF1CE88CA0D5F6")]}, "full"),
+        ({"apt_repositories": [Release.changed(key_fingerprint="G251F649638B680236DCF9BB8FF1CE88CA0D5F6D")]}, "full"),
         (
-            {"apt_repositories": [repository(key_fingerprint="F251 F649 638B 6802 36DC F9BB 8FF1 CE88 CA0D 5F6D")]},
+            {
+                "apt_repositories": [
+                    Release.changed(key_fingerprint="F251 F649 638B 6802 36DC F9BB 8FF1 CE88 CA0D 5F6D")
+                ]
+            },
             "full",
         ),
         # URLs: https, and nothing a sources file or a shell would read as more.
-        ({"apt_repositories": [repository(url="https://release-noble.infrahouse.com/'")]}, "isn't an https URL"),
-        ({"apt_repositories": [repository(url='https://release-noble.infrahouse.com/"')]}, "isn't an https URL"),
-        ({"apt_repositories": [repository(url="https://example.com/ noble main")]}, "isn't an https URL"),
-        ({"apt_repositories": [repository(url="https://example.com/\nURIs: https://evil.example.com/")]}, "https URL"),
-        ({"apt_repositories": [repository(url="http://release-noble.infrahouse.com/")]}, "isn't an https URL"),
-        ({"apt_repositories": [repository(url="https://user:pass@example.com/")]}, "isn't an https URL"),
-        ({"apt_repositories": [repository(key_url="https://example.com/key';reboot;'")]}, "isn't an https URL"),
-        ({"apt_repositories": [repository(key_url="https://example.com/$(reboot)")]}, "isn't an https URL"),
+        ({"apt_repositories": [Release.changed(url="https://release-noble.infrahouse.com/'")]}, "isn't an https URL"),
+        ({"apt_repositories": [Release.changed(url='https://release-noble.infrahouse.com/"')]}, "isn't an https URL"),
+        ({"apt_repositories": [Release.changed(url="https://example.com/ noble main")]}, "isn't an https URL"),
+        (
+            {"apt_repositories": [Release.changed(url="https://example.com/\nURIs: https://evil.example.com/")]},
+            "https URL",
+        ),
+        ({"apt_repositories": [Release.changed(url="http://release-noble.infrahouse.com/")]}, "isn't an https URL"),
+        ({"apt_repositories": [Release.changed(url="https://user:pass@example.com/")]}, "isn't an https URL"),
+        ({"apt_repositories": [Release.changed(key_url="https://example.com/key';reboot;'")]}, "isn't an https URL"),
+        ({"apt_repositories": [Release.changed(key_url="https://example.com/$(reboot)")]}, "isn't an https URL"),
         # Suites, components and names.
-        ({"apt_repositories": [repository(suite="noble main")]}, "suite: 'noble main'"),
-        ({"apt_repositories": [repository(suite="./")]}, "suite: './'"),
-        ({"apt_repositories": [repository(components=[])]}, "components is a list"),
-        ({"apt_repositories": [repository(components=["main\nSigned-By: /etc/apt/trusted.gpg"])]}, "component"),
-        ({"apt_repositories": [repository(name="../trusted")]}, "name: '../trusted'"),
-        ({"apt_repositories": [repository(name="Infra House")]}, "name"),
-        ({"apt_repositories": [repository(), repository(url="https://example.com/")]}, "two repositories named"),
+        ({"apt_repositories": [Release.changed(suite="noble main")]}, "suite: 'noble main'"),
+        ({"apt_repositories": [Release.changed(suite="./")]}, "suite: './'"),
+        ({"apt_repositories": [Release.changed(components=[])]}, "components is a list"),
+        ({"apt_repositories": [Release.changed(components=["main\nSigned-By: /etc/apt/trusted.gpg"])]}, "component"),
+        ({"apt_repositories": [Release.changed(name="../trusted")]}, "name: '../trusted'"),
+        ({"apt_repositories": [Release.changed(name="Infra House")]}, "name"),
+        (
+            {"apt_repositories": [Release.changed(), Release.changed(url="https://example.com/")]},
+            "two repositories named",
+        ),
     ],
 )
-def test_contents_rejects(config_path, settings: dict, message: str) -> None:
+def test_contents_rejects(config_path: Callable[..., str], settings: dict, message: str) -> None:
     """A value of the wrong type or form is refused when the config loads, as Config refuses its other keys."""
     with pytest.raises(ValueError, match=message):
         Config(config_path(**settings))
 
 
-def test_the_document_holds_the_values_as_the_config_has_them(config_path) -> None:
+def test_the_document_holds_the_values_as_the_config_has_them(config_path: Callable[..., str]) -> None:
     """What goes to the slot is a JSON document of the values, the same as the config's keys."""
     document = Config(config_path(**CONTENTS)).contents.document()
     assert json.loads(document) == CONTENTS
@@ -188,7 +202,11 @@ def fixture_contents_cli(cli: FakeMultipassCLI) -> FakeMultipassCLI:
     :return: the fake multipass, whose launch leaves the instance Running.
     """
 
-    def launch(args: List[str]):
+    def launch(args: List[str]) -> Tuple[int, str, str]:
+        """
+        :param args: multipass launch's arguments.
+        :return: success, the instance it names Running.
+        """
         cli.instances[args[args.index("--name") + 1]] = "Running"
         return 0, "", ""
 
@@ -196,30 +214,38 @@ def fixture_contents_cli(cli: FakeMultipassCLI) -> FakeMultipassCLI:
     return cli
 
 
-def script_runs(cli: FakeMultipassCLI) -> List[int]:
-    """
-    :param cli: the fake multipass.
-    :return: where in its calls the contents' script ran, in order.
-    """
-    command = ["sudo", "python3", "-I", CONTENTS_SCRIPT_PATH, CONTENTS_PATH]
-    return [number for number, call in enumerate(cli.calls) if call[0] == "exec" and call[3:] == command]
+class SlotCalls:
+    """What the fake multipass was asked to do with the pool's contents."""
 
+    # The contents' script, as runnerd runs it in a slot: after multipass exec <slot> --.
+    SCRIPT = ["sudo", "python3", "-I", CONTENTS_SCRIPT_PATH, CONTENTS_PATH]
 
-def transfers(cli: FakeMultipassCLI, name: str) -> List[bytes]:
-    """
-    :param cli: the fake multipass.
-    :param name: a slot.
-    :return: what each multipass transfer to the slot sent on its standard input, in order.
-    """
-    return [
-        cli.options[number]["input"]
-        for number, call in enumerate(cli.calls)
-        if call[0] == "transfer" and call[2].startswith(f"{name}:")
-    ]
+    @classmethod
+    def script_runs(cls, cli: FakeMultipassCLI) -> List[int]:
+        """
+        :param cli: the fake multipass.
+        :return: where in its calls the contents' script ran, in order.
+        """
+        return [number for number, call in enumerate(cli.calls) if call[0] == "exec" and call[3:] == cls.SCRIPT]
+
+    @staticmethod
+    def transfers(cli: FakeMultipassCLI, name: str) -> List[bytes]:
+        """
+        :param cli: the fake multipass.
+        :param name: a slot.
+        :return: what each multipass transfer to the slot sent on its standard input, in order.
+        """
+        return [
+            cli.options[number]["input"]
+            for number, call in enumerate(cli.calls)
+            if call[0] == "transfer" and call[2].startswith(f"{name}:")
+        ]
 
 
 @pytest.mark.parametrize("platform", ["linux", "darwin", "win32"])
-def test_build_installs_the_contents_before_the_stop_and_the_snapshot(contents_cli, config_path, monkeypatch, platform):
+def test_build_installs_the_contents_before_the_stop_and_the_snapshot(
+    contents_cli: FakeMultipassCLI, config_path: Callable[..., str], monkeypatch: pytest.MonkeyPatch, platform: str
+) -> None:
     """
     On every host, build sends the contents and the script into each slot, runs the script once the slot has launched,
     and only then stops the slot and snapshots it: the clean snapshot holds the contents.
@@ -229,7 +255,7 @@ def test_build_installs_the_contents_before_the_stop_and_the_snapshot(contents_c
     assert build(Config(config_path(**CONTENTS)), Multipass("multipass"), False) == 0
     for name in ("mac-1", "mac-2"):
         sent = [cli.calls.index(["transfer", "-", f"{name}:{path}"]) for path in (CONTENTS_PATH, CONTENTS_SCRIPT_PATH)]
-        ran = [number for number in script_runs(cli) if cli.calls[number][1] == name]
+        ran = [number for number in SlotCalls.script_runs(cli) if cli.calls[number][1] == name]
         launched = cli.calls.index(next(call for call in cli.commands("launch") if name in call))
         ready = cli.calls.index(["exec", name, "--", "test", "-f", runnerd.READY_MARKER])
         stopped = cli.calls.index(["stop", name])
@@ -239,30 +265,36 @@ def test_build_installs_the_contents_before_the_stop_and_the_snapshot(contents_c
     assert cli.instances == {"mac-1": "Stopped", "mac-2": "Stopped"}
 
 
-def test_what_reaches_the_slot_is_the_values_as_data(contents_cli, config_path):
+def test_what_reaches_the_slot_is_the_values_as_data(
+    contents_cli: FakeMultipassCLI, config_path: Callable[..., str]
+) -> None:
     """
     The values reach the slot as a JSON document on multipass transfer's standard input, with the script beside it.
     No value is in any multipass command's arguments: the script's command line is runnerd's own.
     """
     cli = contents_cli
     assert Build(Config(config_path(slots=1, **CONTENTS)), Multipass("multipass"), False, True).run() == 0
-    assert transfers(cli, "mac-1") == [json.dumps(CONTENTS).encode(), SLOT_CONTENTS_SCRIPT.encode()]
+    assert SlotCalls.transfers(cli, "mac-1") == [json.dumps(CONTENTS).encode(), SLOT_CONTENTS_SCRIPT.encode()]
     values = CONTENTS["packages"] + CONTENTS["prepull_images"]
     values += [RELEASE[key] for key in ("name", "url", "key_url", "key_fingerprint")]
     assert not [(value, call) for call in cli.calls for value in values if any(value in arg for arg in call)]
 
 
-def test_without_contents_nothing_is_sent(contents_cli, config_path, caplog):
+def test_without_contents_nothing_is_sent(
+    contents_cli: FakeMultipassCLI, config_path: Callable[..., str], caplog: pytest.LogCaptureFixture
+) -> None:
     """A config without contents builds as before: nothing is sent to the slot, and no script runs; the log says so."""
     cli = contents_cli
     with caplog.at_level(logging.INFO, logger="runnerd"):
         assert Build(Config(config_path()), Multipass("multipass"), False, True).run() == 0
     assert cli.commands("transfer") == []
-    assert script_runs(cli) == []
+    assert SlotCalls.script_runs(cli) == []
     assert "the config names no packages, apt repositories or images" in caplog.text
 
 
-def test_relaunch_installs_the_contents_at_every_launch(contents_cli, config_path):
+def test_relaunch_installs_the_contents_at_every_launch(
+    contents_cli: FakeMultipassCLI, config_path: Callable[..., str]
+) -> None:
     """With reset: relaunch, every launch for a job installs the contents too, after base.yaml's setup is ready."""
     cli = contents_cli
     cli.instances["mac-1"] = "Running"
@@ -272,17 +304,19 @@ def test_relaunch_installs_the_contents_at_every_launch(contents_cli, config_pat
     for _ in range(2):
         slot.reset()
     launches = [number for number, call in enumerate(cli.calls) if call[0] == "launch"]
-    runs = script_runs(cli)
+    runs = SlotCalls.script_runs(cli)
     assert len(launches) == 2 and len(runs) == 2
     assert launches[0] < runs[0] < launches[1] < runs[1]
-    assert transfers(cli, "mac-1") == [json.dumps(CONTENTS).encode(), SLOT_CONTENTS_SCRIPT.encode()] * 2
+    assert SlotCalls.transfers(cli, "mac-1") == [json.dumps(CONTENTS).encode(), SLOT_CONTENTS_SCRIPT.encode()] * 2
     # What is left of LAUNCH_TIMEOUT_SECONDS after the transfers, in whole seconds: this test's clock is the real one.
     assert all(
         LAUNCH_TIMEOUT_SECONDS - 1 <= cli.options[number]["timeout"] <= LAUNCH_TIMEOUT_SECONDS for number in runs
     )
 
 
-def test_a_relaunch_whose_contents_fail_is_a_failure_the_slot_retries(contents_cli, config_path):
+def test_a_relaunch_whose_contents_fail_is_a_failure_the_slot_retries(
+    contents_cli: FakeMultipassCLI, config_path: Callable[..., str]
+) -> None:
     """With reset: relaunch, contents that fail raise a MultipassError: the slot retries, as for any other."""
     cli = contents_cli
     cli.handlers["exec"] = lambda args: (
@@ -319,7 +353,13 @@ def fixture_slots(cli: FakeMultipassCLI, monkeypatch: pytest.MonkeyPatch) -> Fak
         "runnerd-slot-contents: image postgres:18 didn't pull (docker exited 1): manifest unknown",
     ],
 )
-def test_contents_that_fail_fail_that_slot_only_and_are_not_retried(slots, cli, config_path, caplog, said):
+def test_contents_that_fail_fail_that_slot_only_and_are_not_retried(
+    slots: FakeSlots,
+    cli: FakeMultipassCLI,
+    config_path: Callable[..., str],
+    caplog: pytest.LogCaptureFixture,
+    said: str,
+) -> None:
     """
     A failure in the contents fails that slot's build, and the log says what failed, as the script said it. It isn't a
     hang: the slot isn't looked into, deleted or launched again, and no snapshot is taken of it. The other slot is
@@ -327,8 +367,12 @@ def test_contents_that_fail_fail_that_slot_only_and_are_not_retried(slots, cli, 
     """
     exec_answer = slots.exec
 
-    def contents_fail(args: List[str]):
-        if args[1] == "mac-2" and args[3:] == ["sudo", "python3", "-I", CONTENTS_SCRIPT_PATH, CONTENTS_PATH]:
+    def contents_fail(args: List[str]) -> Tuple[int, str, str]:
+        """
+        :param args: multipass exec's arguments.
+        :return: the script's failure in mac-2, as it says it; anything else as the slots answer it.
+        """
+        if args[1] == "mac-2" and args[3:] == SlotCalls.SCRIPT:
             return 1, "", f"Reading package lists...\n{said}\n"
         return exec_answer(args)
 
@@ -345,7 +389,9 @@ def test_contents_that_fail_fail_that_slot_only_and_are_not_retried(slots, cli, 
     assert "failed: mac-2" in caplog.text
 
 
-def test_contents_that_take_too_long_are_a_failure_not_a_hang(slots, cli, config_path, caplog):
+def test_contents_that_take_too_long_are_a_failure_not_a_hang(
+    slots: FakeSlots, cli: FakeMultipassCLI, config_path: Callable[..., str], caplog: pytest.LogCaptureFixture
+) -> None:
     """
     Contents that take all of CONTENTS_SECONDS fail the slot: the log says how long they took, and the slot isn't taken
     for a hung launch: not looked into, deleted or launched again.
@@ -362,7 +408,9 @@ def test_contents_that_take_too_long_are_a_failure_not_a_hang(slots, cli, config
     assert cli.clock == CONTENTS_SECONDS
 
 
-def test_the_contents_share_their_time(slots, cli, config_path):
+def test_the_contents_share_their_time(
+    slots: FakeSlots, cli: FakeMultipassCLI, config_path: Callable[..., str]
+) -> None:
     """
     The two transfers and the script share CONTENTS_SECONDS on Linux: a transfer gets at most 30 s, and the script what
     is left after them.
@@ -371,19 +419,23 @@ def test_the_contents_share_their_time(slots, cli, config_path):
     assert slots.build(config_path(slots=1, **CONTENTS)) == 0
     sent = [number for number, call in enumerate(cli.calls) if call[0] == "transfer"]
     assert [cli.options[number]["timeout"] for number in sent] == [30, 30]
-    assert [cli.options[number]["timeout"] for number in script_runs(cli)] == [CONTENTS_SECONDS - 20]
+    assert [cli.options[number]["timeout"] for number in SlotCalls.script_runs(cli)] == [CONTENTS_SECONDS - 20]
 
 
 @pytest.mark.usefixtures("slots")
 @pytest.mark.parametrize("platform", ["darwin", "win32"])
-def test_mac_and_windows_give_the_contents_a_launchs_time(cli, config_path, monkeypatch, platform):
+def test_mac_and_windows_give_the_contents_a_launchs_time(
+    cli: FakeMultipassCLI, config_path: Callable[..., str], monkeypatch: pytest.MonkeyPatch, platform: str
+) -> None:
     """On Mac and Windows, where nothing else in a build is bounded, the contents get LAUNCH_TIMEOUT_SECONDS."""
     monkeypatch.setattr(runnerd.sys, "platform", platform)
     assert build(Config(config_path(slots=1, **CONTENTS)), Multipass("multipass"), False) == 0
-    assert [cli.options[number]["timeout"] for number in script_runs(cli)] == [LAUNCH_TIMEOUT_SECONDS]
+    assert [cli.options[number]["timeout"] for number in SlotCalls.script_runs(cli)] == [LAUNCH_TIMEOUT_SECONDS]
 
 
-def test_a_hung_slot_is_launched_again_before_any_slot_installs_its_contents(slots, cli, config_path, caplog):
+def test_a_hung_slot_is_launched_again_before_any_slot_installs_its_contents(
+    slots: FakeSlots, cli: FakeMultipassCLI, config_path: Callable[..., str], caplog: pytest.LogCaptureFixture
+) -> None:
     """
     The slot whose launch hung is launched again once the other slots have launched, and before any of them installs
     the contents: no other slot is launching or installing while it does. Then every launched slot installs them,
@@ -395,8 +447,8 @@ def test_a_hung_slot_is_launched_again_before_any_slot_installs_its_contents(slo
     launches = [number for number, call in enumerate(cli.calls) if call[0] == "launch"]
     assert len(launches) == 3
     assert cli.calls[launches[2]][cli.calls[launches[2]].index("--name") + 1] == "mac-2"
-    assert launches[2] < min(script_runs(cli))
-    assert len(script_runs(cli)) == 2
+    assert launches[2] < min(SlotCalls.script_runs(cli))
+    assert len(SlotCalls.script_runs(cli)) == 2
     assert "launching mac-2 again, now that the other slots have launched" in caplog.text
 
 
@@ -414,7 +466,9 @@ class ClockAt(logging.Handler):
             self.seen.append(self.cli.clock)
 
 
-def test_the_bounds_hold_with_contents_that_take_all_their_time(slots, cli, config_path, caplog):
+def test_the_bounds_hold_with_contents_that_take_all_their_time(
+    slots: FakeSlots, cli: FakeMultipassCLI, config_path: Callable[..., str], caplog: pytest.LogCaptureFixture
+) -> None:
     """
     The build's worst case, as Build's docstring and the README add it up, with --force over two slots that exist.
     mac-1: the list before its launch takes all but a second of its time, and so does its delete; both launches hang;
@@ -490,7 +544,7 @@ def test_the_bounds_in_the_docstring_add_up() -> None:
     assert f"`CONTENTS_SECONDS`, {CONTENTS_SECONDS} s" in readme
 
 
-def test_summary_names_what_the_slots_get(config_path) -> None:
+def test_summary_names_what_the_slots_get(config_path: Callable[..., str]) -> None:
     """The build's log line about the contents counts each kind, and names the repositories and images."""
     summary = Config(config_path(**CONTENTS)).contents.summary()
     assert summary.startswith("1 apt repository (infrahouse-release), 3 packages, 2 images to pre-pull (postgres:18, ")

@@ -597,7 +597,7 @@ class SlotContents:
     repository: see SLOT_CONTENTS_SCRIPT.
     """
 
-    def __init__(self, apt_repositories: List[AptRepository], packages: List[str], prepull_images: List[str]):
+    def __init__(self, apt_repositories: List[AptRepository], packages: List[str], prepull_images: List[str]) -> None:
         """
         :param apt_repositories: the repositories, in the order they are added.
         :param packages: the packages, installed from Ubuntu's archive and the repositories together.
