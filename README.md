@@ -795,18 +795,20 @@ What runnerd does on its own, and logs:
 - On Linux, `build` gives each slot's launch, cloud-init and ready check 480 s in all. On EC2, one launch in 24 hung
   with the host idle, and building that slot again alone worked. So a slot whose launch hangs past the 480 s is
   looked into in the log (`multipass list` and `info`, its qemu process, what multipassd's journal says about it,
-  cloud-init's status if the slot answers), deleted, and launched again, with 360 s, once the other slots have
-  launched and before any of them installs the config's contents: nothing else launches or installs meanwhile. If it
-  hangs again, `build` deletes it, names it, and exits 1. Then every slot that has launched installs the contents,
-  with 600 s of their own (see Slot contents), and is stopped and snapshotted. Every other wait of a build on Linux is
-  bounded too (a `multipass list` 30 s, a stop or a snapshot 90 s, a delete 120 s), whatever hangs: a slot that hangs
-  twice is named within 1260 s (21 minutes) of the start, whatever the contents, and `build` ends within 2250 s
-  (under 38 minutes); with no hang, within 1440 s (24 minutes). Only a hang is tried again: a launch that fails (a
-  cloud-init error, no ready marker, a wrong fingerprint on Docker's key) fails the build as before, and so do
-  contents that fail or run out of their time; the log has the cause. If the delete fails or takes over 120 s, the log
-  says the slot may be left half-deleted: delete it (`/snap/bin/multipass delete --purge <slot>`) before the next
-  `build`, which takes a slot that exists for built. On the Mac and Windows, a launch and the contents still get 30
-  minutes each, every other command the time it had, and a hang fails the build.
+  cloud-init's status if the slot answers), deleted, and launched again at once, with 480 s again: each slot builds in
+  a thread of its own, and the other slots go on meanwhile, launching or installing the config's contents, as slots
+  launching together do. If it hangs again, `build` deletes it, names it, and exits 1. A slot that has launched
+  installs the contents, with 600 s of their own (see Slot contents), and is stopped and snapshotted. Every other wait
+  of a build on Linux is bounded too (a `multipass list` 30 s, a stop or a snapshot 90 s, a delete 120 s), whatever
+  hangs. A slot whose launch doesn't hang is built within 1440 s (24 minutes) of the start. A slot that hangs twice is
+  named within 1380 s (23 minutes), and `build` exits 1 within 1590 s (under 27 minutes), whatever the other slots'
+  contents take, unless another slot's launch hung too. A slot whose second launch works is built within 2160 s (36
+  minutes), the most a build takes. Only a hang is tried again: a launch that fails (a cloud-init error, no ready
+  marker, a wrong fingerprint on Docker's key) fails the build as before, and so do contents that fail or run out of
+  their time; the log has the cause. If the delete fails or takes over 120 s, the log says the slot may be left
+  half-deleted: delete it (`/snap/bin/multipass delete --purge <slot>`) before the next `build`, which takes a slot
+  that exists for built. On the Mac and Windows, a launch and the contents still get 30 minutes each, every other
+  command the time it had, and a hang fails the build.
 - If a slot stops on an error runnerd can't retry, `run` drains the other slots and exits 1, with the traceback in
   the log; launchd, the scheduled task or systemd starts it again.
 
