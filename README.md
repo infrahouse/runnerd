@@ -206,7 +206,9 @@ contents never pass for a hung launch. Why 600 s: apt's numbers for `ec2.json`'s
 Docker, the runner and an image, took 260 to 365 s on EC2. The log says how long each slot's contents took
 (`the pool's contents are in, after <n> s`).
 
-`run` doesn't read the contents: a change to them takes a rebuild (see Upgrading).
+With `reset: "snapshot"`, the default, `run` doesn't apply the contents: every job boots the slot's clean snapshot,
+as `build` made it, and a change to the contents takes a rebuild (see Upgrading). With `reset: "relaunch"`, every
+launch installs the contents the config named when `run` started.
 
 ## GitHub token
 
@@ -318,16 +320,18 @@ terraform-aws-actions-runner's runnerd mode launches, the Puppet fact `runnerd` 
 `github_app_id`, `github_app_kms_key_arn` and `github_org_name`, and the host's Puppet role writes them into the
 config.
 
-Check, as root on the host, that the command works and prints no token:
+Check, as root on the host, that the command works and prints no token. The command's output goes to `wc` alone, and
+`pipefail` makes the line fail when the command does:
 
 ```bash
-/usr/local/bin/ih-github runner-app-token --app-id <github_app_id> --kms-key-arn <github_app_kms_key_arn> \
-    --org <org> | /usr/bin/wc -c
+/bin/bash -o pipefail -c '/usr/local/bin/ih-github runner-app-token --app-id <github_app_id> \
+    --kms-key-arn <github_app_kms_key_arn> --org <org> | /usr/bin/wc -c' && echo works
 ```
 
-It must print a number, 41 for an installation token and its newline, and nothing else: the token itself never shows.
-If it prints a line of error, and 0, the role can't sign with the key, or the App isn't installed in the
-organization: the line says which.
+It must print a number above 1, the length of one line of output, and `works`: the command exited 0. The token itself
+never shows, and its length varies: GitHub's installation tokens have no fixed length. If it prints a line of error,
+then 0, and no `works`, the role can't sign with the key, or the App isn't installed in the organization: the line
+says which.
 
 runnerd gives the command 60 s each time, and kills it past them. When the command fails or runs out of time, the log
 has its exit code and the end of its standard error, never its standard output, and the slot tries again a minute
@@ -627,7 +631,7 @@ root too.
    In `/etc/runnerd/runnerd.json`, set `org`, and set `host`, which names the slots and their runners: no two hosts
    of the organization may share it. In `token_command`, put the App's ID and its key's ARN in place of the
    placeholders, and the organization after `--org`. Then check the command (GitHub token, above): it must print a
-   number and nothing else. A host without the App stores a fine-grained token instead (GitHub token, above), and its
+   number and `works`. A host without the App stores a fine-grained token instead (GitHub token, above), and its
    config has `token_file` in place of `token_command`. The config's `apt_repositories`, `packages` and
    `prepull_images` are what the next step installs in the slots (see Slot contents).
 
@@ -713,8 +717,9 @@ config and the token: `build` needs a config, but never reads the token or runs 
   launched: at `build`, and for every job with `reset: "relaunch"`.
 - The slots' contents are in the built slots: `build` installs them, from the config it reads. So an image that
   carries the built slots is built with the pool's config, its `apt_repositories`, `packages` and `prepull_images` as
-  the pool's hosts are to have them. `run` doesn't apply them: a host serves its slots as they were built, whatever
-  contents its own config names.
+  the pool's hosts are to have them. With `reset: "snapshot"`, as in `ec2.json`, `run` doesn't apply them: a host
+  serves its slots as they were built, whatever contents its own config names. With `reset: "relaunch"`, every launch
+  installs the contents of the config `run` read.
 - `ih-github` is the host's, to get the token; a slot never has the token, or anything that gets one.
 
 ## Operating
@@ -854,7 +859,8 @@ folders. The steps below are for a Mac and for Windows. A Linux host's are at th
 
    `base.yaml` used to pre-pull `postgres:18`; the config's `prepull_images` does now, and `mac.json` and
    `windows.json` name it. A host whose config doesn't name `postgres:18` (one that keeps its own config without the
-   new key, say) loses it at its next `build --force`: add `"prepull_images": ["postgres:18"]` to keep it.
+   new key, say) loses it at its next `build --force`; with `reset: "relaunch"`, at the next launch once runnerd starts
+   again (step 5), with no rebuild. Add `"prepull_images": ["postgres:18"]` to keep it.
 
 2. Stop runnerd.
 
@@ -1021,8 +1027,9 @@ config is `/etc/runnerd/runnerd.json`, outside the clone, so the pull never touc
 | `ec2.json` | Compare it with `/etc/runnerd/runnerd.json`, and take over what you need. |
 | `apt_repositories`, `packages` or `prepull_images` in `/etc/runnerd/runnerd.json` | Rebuild the slots (below). |
 
-A host whose config doesn't name `postgres:18` in `prepull_images` loses it at its next `build --force`: `base.yaml`
-used to pre-pull it, and doesn't any more. `ec2.json` names no image. To move a host from `token_file` to the runner
+A host whose config doesn't name `postgres:18` in `prepull_images` loses it at its next `build --force`, or, with
+`reset: "relaunch"`, at the next launch once runnerd starts again: `base.yaml` used to pre-pull it, and doesn't any
+more. `ec2.json` names no image. To move a host from `token_file` to the runner
 App's token, install infrahouse-toolkit and set `token_command` as Setup: Linux's step 5 does, and check it, before
 `token_file` goes.
 
