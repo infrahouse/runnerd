@@ -356,3 +356,35 @@ def test_a_github_error_that_reflects_the_token_doesnt_pass_it_on(
     assert TOKEN not in StandIn.everything_said(raised.value)
     assert TOKEN not in caplog.text
     assert raised.value.__cause__ is None and raised.value.__context__ is None
+
+
+# A stateless installation token, as GitHub documents them: ghs_<id>_<header>.<payload>.<signature>. Made up.
+STATELESS = (
+    "ghs_" + "1234567" + "_" + "eyJhbGciOiJSUzI1NiJ9" + "." + "eyJpc3MiOiIxIiwic3ViIjoiMiJ9" + "." + "c2lnbmF0dXJl-_x"
+)
+PAT = "github_pat_" + "11ABCDEFG0" * 3 + "_" + "abcdefghij" * 5
+
+
+@pytest.mark.parametrize(
+    "credential",
+    [STATELESS, TOKEN, LONG_TOKEN, PAT, "v1." + "0123456789abcdef" * 2 + "01234567"],
+    ids=["stateless", "classic", "long", "pat", "v1"],
+)
+@pytest.mark.parametrize("before", ["Error: refused ", "Error: refused error_token_", "x"], ids=["space", "word", "x"])
+def test_a_credential_on_stderr_is_scrubbed_whole_with_nothing_on_stdout(
+    token_config: Callable[[str], Config], caplog: pytest.LogCaptureFixture, credential: str, before: str
+) -> None:
+    """
+    A failing command that prints nothing on its standard output, and a credential on its standard error, whatever is
+    right before it: the whole credential is scrubbed, its last part too (a stateless token's signature, say), from
+    the error, what it was raised from, and the log.
+    """
+    config = token_config(f"print({before + credential + ' at the end'!r}, file=sys.stderr); sys.exit(1)")
+    with caplog.at_level(logging.DEBUG, logger="runnerd"):
+        with pytest.raises(GitHubError) as raised:
+            config.token()
+        logging.getLogger("runnerd").error("[mac-1] failed", exc_info=raised.value)
+    said = StandIn.everything_said(raised.value) + caplog.text
+    assert "exited 1: " in str(raised.value) and "[REDACTED] at the end" in str(raised.value)
+    for part in (credential, credential[-10:], credential.split(".")[-1]):
+        assert part not in said
