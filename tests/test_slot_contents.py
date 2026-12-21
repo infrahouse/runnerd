@@ -27,6 +27,7 @@ from runnerd import (
     CONTENTS_SECONDS,
     DIAGNOSE_SECONDS,
     LAUNCH_BUDGET_SECONDS,
+    LAUNCH_REPORT_SECONDS,
     LAUNCH_STEP_SECONDS,
     LAUNCH_TIMEOUT_SECONDS,
     PURGE_SECONDS,
@@ -566,10 +567,12 @@ class Slowest:  # pylint: disable=too-few-public-methods
         args = argv[1:]
         if argv[0] in (PS, JOURNALCTL) or args in (["list"], ["info", self.hung]) or args[-1:] == ["--long"]:
             return math.inf
+        if args[0] == "launch":
+            # All but a second of its budget, which is what multipass is told, and LAUNCH_REPORT_SECONDS.
+            return int(args[args.index("--timeout") + 1]) + LAUNCH_REPORT_SECONDS - 1
         times = {
             "list": BUILD_LIST_SECONDS - 1,
             "delete": PURGE_SECONDS - 1,
-            "launch": LAUNCH_BUDGET_SECONDS - 1,
             "stop": BUILD_STOP_SECONDS - 1,
             "snapshot": BUILD_SNAPSHOT_SECONDS - 1,
         }
@@ -578,35 +581,37 @@ class Slowest:  # pylint: disable=too-few-public-methods
         return float(times.get(args[0], 0))
 
 
-def test_a_slot_that_hangs_twice_ends_the_build_within_its_bound_beside_a_slow_slot(
+BEFORE = BUILD_LIST_SECONDS - 1 + PURGE_SECONDS - 1
+AFTER_HANG = 5 * DIAGNOSE_SECONDS + PURGE_SECONDS - 1
+FINISH = CONTENTS_SECONDS - 1 + BUILD_STOP_SECONDS - 1 + BUILD_SNAPSHOT_SECONDS - 1
+
+
+def test_a_slot_that_hangs_twice_ends_the_build_within_its_bound_whatever_the_others_do(
     slots: FakeSlots, clocks: ThreadClocks, config_path: Callable[..., str], caplog: pytest.LogCaptureFixture
 ) -> None:
     """
-    build's worst case when a slot hangs twice, with --force over two slots that exist and every wait taking all of its
-    time. mac-1: its list and delete, both launches hang, every command that looks into it doesn't answer, each delete
-    after a hang. mac-2, beside it: its list, delete, launch, contents, stop and snapshot each take all but a second.
-    mac-1 is named within 1380 s, and build returns 1 within 1590 s, whatever mac-2's contents take: well before 30
-    minutes.
+    The double hang's worst case, as the review found it, with --force over three slots that exist and every wait taking
+    all of its time. mac-1 hangs twice. mac-2 hangs once, and its second launch then works. mac-3 launches, then waits.
+    No slot installs any contents: once mac-1 has hung twice, the build has failed, and mac-2 and mac-3 are deleted
+    unbuilt. mac-1 is named within 1260 s, and build returns 1 within 1470 s.
     """
-    slots.cli.instances.update({"mac-1": "Stopped", "mac-2": "Stopped"})
+    slots.cli.instances.update({"mac-1": "Stopped", "mac-2": "Stopped", "mac-3": "Stopped"})
     slots.seconds = Slowest("mac-1").seconds
     slots.plan("mac-1", "hang", "hang")
+    slots.plan("mac-2", "hang")
     hung_again = ClockAt(clocks, "the launch hung again")
     logging.getLogger("runnerd").addHandler(hung_again)
     try:
         with caplog.at_level(logging.INFO, logger="runnerd"):
-            assert slots.build(config_path(**CONTENTS), force=True) == 1
+            assert slots.build(config_path(slots=3, **CONTENTS), force=True) == 1
     finally:
         logging.getLogger("runnerd").removeHandler(hung_again)
-    before = BUILD_LIST_SECONDS - 1 + PURGE_SECONDS - 1
-    after_hang = 5 * DIAGNOSE_SECONDS + PURGE_SECONDS - 1
-    hung_twice = before + LAUNCH_BUDGET_SECONDS + after_hang + RETRY_BUDGET_SECONDS
-    sibling = before + LAUNCH_BUDGET_SECONDS - 1 + CONTENTS_SECONDS - 1 + BUILD_STOP_SECONDS - 1
-    sibling += BUILD_SNAPSHOT_SECONDS - 1
-    assert hung_again.seen == [hung_twice] and hung_twice <= 1380
-    assert clocks.now() == max(hung_twice + after_hang, sibling) <= 1590 < 30 * 60
-    assert "failed: mac-1" in caplog.text
-    assert "[mac-2] built" in caplog.text
+    hung_twice = BEFORE + LAUNCH_BUDGET_SECONDS + AFTER_HANG + RETRY_BUDGET_SECONDS
+    assert hung_again.seen == [hung_twice] and hung_twice <= 1260
+    assert clocks.now() == hung_twice + AFTER_HANG <= 1470 < 30 * 60
+    assert SlotCalls.script_runs(slots.cli) == []
+    assert slots.cli.commands("snapshot") == [] and slots.cli.instances == {}
+    assert "failed: mac-1, mac-2, mac-3" in caplog.text
 
 
 def test_a_slot_whose_second_launch_works_is_the_slowest_build(
@@ -614,16 +619,14 @@ def test_a_slot_whose_second_launch_works_is_the_slowest_build(
 ) -> None:
     """
     The longest build: a slot whose first launch hangs and whose second launch, contents, stop and snapshot then each
-    take all but a second of their time, after a list and a delete (--force) that do. It is built within 2160 s.
+    take all but a second of their time, after a list and a delete (--force) that do. It is built within 2040 s: the
+    build could still succeed, so its contents have all their time.
     """
     slots.cli.instances["mac-1"] = "Stopped"
     slots.seconds = Slowest("mac-1").seconds
     slots.plan("mac-1", "hang")
     assert slots.build(config_path(slots=1, **CONTENTS), force=True) == 0
-    before = BUILD_LIST_SECONDS - 1 + PURGE_SECONDS - 1
-    after_hang = 5 * DIAGNOSE_SECONDS + PURGE_SECONDS - 1
-    finish = CONTENTS_SECONDS - 1 + BUILD_STOP_SECONDS - 1 + BUILD_SNAPSHOT_SECONDS - 1
-    assert clocks.now() == before + LAUNCH_BUDGET_SECONDS + after_hang + RETRY_BUDGET_SECONDS - 1 + finish <= 2160
+    assert clocks.now() == BEFORE + LAUNCH_BUDGET_SECONDS + AFTER_HANG + RETRY_BUDGET_SECONDS - 1 + FINISH <= 2040
 
 
 def test_slots_build_at_once(slots: FakeSlots, clocks: ThreadClocks, config_path: Callable[..., str]) -> None:
@@ -634,35 +637,51 @@ def test_slots_build_at_once(slots: FakeSlots, clocks: ThreadClocks, config_path
     slots.cli.instances.update({"mac-1": "Stopped", "mac-2": "Stopped", "mac-3": "Stopped"})
     slots.seconds = Slowest("").seconds
     assert slots.build(config_path(slots=3, **CONTENTS), force=True) == 0
-    one = BUILD_LIST_SECONDS + PURGE_SECONDS + LAUNCH_BUDGET_SECONDS + CONTENTS_SECONDS + BUILD_STOP_SECONDS
-    one += BUILD_SNAPSHOT_SECONDS - 6
-    assert clocks.now() == one <= 1440
+    assert clocks.now() == BEFORE + LAUNCH_BUDGET_SECONDS - 1 + FINISH <= 1440
+
+
+def test_a_hung_slot_is_launched_again_before_any_slot_installs_its_contents(
+    slots: FakeSlots, cli: FakeMultipassCLI, config_path: Callable[..., str]
+) -> None:
+    """
+    The slot whose launch hung is launched again once the other slots have launched, and before any of them installs
+    the contents: no other slot launches or installs anything while it does. Then every slot installs them, and is
+    built.
+    """
+    slots.plan("mac-2", "hang")
+    assert slots.build(config_path(**CONTENTS)) == 0
+    launches = [number for number, call in enumerate(cli.calls) if call[0] == "launch"]
+    assert len(launches) == 3 and launches[2] < min(SlotCalls.script_runs(cli))
+    assert len(SlotCalls.script_runs(cli)) == 2
 
 
 def test_the_bounds_in_the_docstring_add_up() -> None:
     """
-    The constants add up to the bounds Build's docstring and the README state: a slot built within 1440 s, a slot that
-    hangs twice named within 1380 s and done within 1590 s, and a slot whose second launch works built within 2160 s.
+    The constants add up to the bounds Build's docstring and the README state: the second round within 870 s, a slot
+    that hangs twice named within 1260 s and the build over within 1470 s, a build with no hang within 1440 s, and one
+    whose second launch works within 2040 s.
     """
     before = BUILD_LIST_SECONDS + PURGE_SECONDS
     launch = LAUNCH_BUDGET_SECONDS + 2 * LAUNCH_STEP_SECONDS
     again = RETRY_BUDGET_SECONDS + 2 * LAUNCH_STEP_SECONDS
     after_hang = 5 * DIAGNOSE_SECONDS + PURGE_SECONDS + DIAGNOSE_SECONDS
     finish = CONTENTS_SECONDS + BUILD_STOP_SECONDS + BUILD_SNAPSHOT_SECONDS
-    assert (before, launch, again, after_hang, finish) == (150, 510, 510, 210, 780)
+    assert (before, launch, again, after_hang, finish) == (150, 510, 390, 210, 780)
+    assert before + launch + after_hang == 870
+    assert 870 + again == 1260
+    # Once a slot hangs twice, the launched slots are deleted (PURGE_SECONDS) while it is looked into and deleted.
+    assert 1260 + max(after_hang, PURGE_SECONDS) == 1470 < 25 * 60
     assert before + launch + finish == 1440
-    assert before + launch + after_hang + again == 1380
-    assert 1380 + after_hang == 1590 < 27 * 60
-    assert 1380 + finish == 2160
+    assert 1260 + finish == 2040
     docstring = " ".join(Build.__doc__.split())
-    for bound in ("1440 s", "1380 s", "1590 s", "2160 s"):
+    for bound in ("870 s", "1260 s", "1470 s", "1440 s", "2040 s"):
         assert bound in docstring
     readme = " ".join((pathlib.Path(__file__).parent.parent / "README.md").read_text(encoding="utf-8").split())
     for bound in (
-        "within 1380 s (23 minutes)",
-        "within 1590 s (under 27 minutes)",
-        "within 2160 s (36 minutes)",
+        "within 1260 s (21 minutes)",
+        "within 1470 s (under 25 minutes)",
         "within 1440 s (24 minutes)",
+        "within 2040 s (34 minutes)",
     ):
         assert bound in readme
     assert f"`CONTENTS_SECONDS`, {CONTENTS_SECONDS} s" in readme
