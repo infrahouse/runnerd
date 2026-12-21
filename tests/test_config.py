@@ -6,6 +6,7 @@ import re
 from typing import Callable
 
 import pytest
+from test_slot_contents import RELEASE
 
 from runnerd import Config, megabytes, parse_dynamic_memory
 
@@ -95,16 +96,7 @@ def test_ec2_example_contents() -> None:
         "trivy",
     ]
     assert "infrahouse-puppet-data" not in contents.packages
-    assert [repository._asdict() for repository in contents.apt_repositories] == [
-        {
-            "name": "infrahouse-release",
-            "url": "https://release-noble.infrahouse.com/",
-            "suite": "noble",
-            "components": ["main"],
-            "key_url": "https://release-noble.infrahouse.com/DEB-GPG-KEY-release-noble.infrahouse.com",
-            "key_fingerprint": "F251F649638B680236DCF9BB8FF1CE88CA0D5F6D",
-        }
-    ]
+    assert [repository._asdict() for repository in contents.apt_repositories] == [RELEASE]
     assert contents.prepull_images == []
 
 
