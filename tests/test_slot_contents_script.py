@@ -56,6 +56,10 @@ for arg in "$@"; do
 done
 exit 64
 """,
+    "apt-cache": """
+[ "$1" = pkgnames ] && cat "$PKGNAMES" && exit 0
+exit 64
+""",
     "docker": """
 for image in ${DOCKER_FAILS:-}; do
     if [ "${@: -1}" = "$image" ]; then echo "Error response from daemon: manifest unknown" >&2; exit 1; fi
@@ -88,6 +92,10 @@ class Slot:
             program.write_text("#!/bin/bash\n" + record + body, encoding="utf-8")
             program.chmod(0o755)
         self.keys(FINGERPRINT)
+        # The packages apt knows, by name, one a line, as apt-cache pkgnames prints them.
+        self.pkgnames = directory / "pkgnames"
+        known = ["golang", "g++", "python3-virtualenv", "procps", "libzstd1", "nodejs"]
+        self.pkgnames.write_text("".join(f"{name}\n" for name in known), encoding="utf-8")
 
     def keys(self, *primaries: str, subkeys: Optional[Dict[str, str]] = None) -> None:
         """
@@ -107,15 +115,21 @@ class Slot:
             ]
         self.listing.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
-    def run(self, document: object, **env: str) -> subprocess.CompletedProcess:
+    def run(self, document: object, without: str = "", **env: str) -> subprocess.CompletedProcess:
         """
         Runs the script on the document, as root runs it in a slot: python3 -I <script> <document>.
 
         :param document: the contents, as runnerd sends them; a string is sent as it is.
+        :param without: a stand-in to leave out; PATH then holds the stand-ins alone, so that no program of the
+            host's stands in for it.
         :param env: the stand-ins' settings: CURL_FAILS, APT_UPDATE_EXITS, APT_UPDATE_SAYS, APT_INSTALL_EXITS,
             APT_INSTALL_SAYS, DOCKER_FAILS.
         :return: the finished script.
         """
+        path = f"{self.bin}{os.pathsep}{os.environ['PATH']}"
+        if without:
+            (self.bin / without).unlink()
+            path = str(self.bin)
         self.calls.write_text("", encoding="utf-8")
         script = self.directory / "runnerd-slot-contents.py"
         script.write_text(SLOT_CONTENTS_SCRIPT.replace("/etc/apt/", f"{self.apt}/"), encoding="utf-8")
@@ -123,8 +137,9 @@ class Slot:
         data.write_text(document if isinstance(document, str) else json.dumps(document), encoding="utf-8")
         environment = dict(
             os.environ,
-            PATH=f"{self.bin}{os.pathsep}{os.environ['PATH']}",
+            PATH=path,
             CALLS=str(self.calls),
+            PKGNAMES=str(self.pkgnames),
             KEY=str(self.key),
             LISTING=str(self.listing),
             **env,
@@ -213,7 +228,7 @@ def test_a_key_whose_fingerprint_matches_is_trusted_for_its_source_alone(slot: S
     assert [call[1:] for call in calls if call[0] == "docker"] == [
         ["pull", "--quiet", "--", image] for image in CONTENTS["prepull_images"]
     ]
-    assert slot.programs() == ["curl", "gpg", "gpg", "gpg", "apt-get", "apt-get", "docker", "docker"]
+    assert slot.programs() == ["curl", "gpg", "gpg", "gpg", "apt-get", "apt-cache", "apt-get", "docker", "docker"]
     assert "infrahouse-release" in result.stdout
 
 
@@ -239,8 +254,8 @@ def test_a_key_whose_fingerprint_doesnt_match_fails_before_apt_trusts_it(
     result = slot.run(CONTENTS)
     assert result.returncode == 1
     assert Slot.last_line(result.stderr) == (
-        f"runnerd-slot-contents: repository infrahouse-release: its key from {RELEASE['key_url']} has fingerprint "
-        f"{found}, not {FINGERPRINT} as the config says"
+        f"runnerd-slot-contents: repository infrahouse-release: its key has fingerprint {found}, not {FINGERPRINT} as "
+        f"the config says (from {RELEASE['key_url']})"
     )
     assert not slot.keyring().exists() and not slot.source().exists()
     assert slot.programs() == ["curl", "gpg"]
@@ -251,8 +266,8 @@ def test_a_key_that_doesnt_download_names_the_repository(slot: Slot) -> None:
     result = slot.run(CONTENTS, CURL_FAILS="1")
     assert result.returncode == 1
     assert Slot.last_line(result.stderr) == (
-        f"runnerd-slot-contents: repository infrahouse-release: its key didn't download from {RELEASE['key_url']} "
-        "(curl exited 6): curl: (6) Could not resolve host: release-noble.infrahouse.com"
+        "runnerd-slot-contents: repository infrahouse-release: its key didn't download: curl exited 6: curl: (6) "
+        f"Could not resolve host: release-noble.infrahouse.com (from {RELEASE['key_url']})"
     )
     assert slot.programs() == ["curl"]
     assert not slot.source().exists()
@@ -271,24 +286,65 @@ def test_a_repository_that_doesnt_answer_is_named(slot: Slot) -> None:
     assert result.returncode == 1
     cause = Slot.last_line(result.stderr)
     assert cause.startswith(
-        "runnerd-slot-contents: apt-get update failed for repository infrahouse-release "
-        "(https://release-noble.infrahouse.com/) (apt-get exited 100): "
+        "runnerd-slot-contents: apt-get update failed for repository infrahouse-release: apt-get exited 100: "
     )
+    assert cause.endswith(" (https://release-noble.infrahouse.com/)")
     assert "Err:2 https://release-noble.infrahouse.com noble InRelease" in cause
     assert "apt-get" in slot.programs() and "docker" not in slot.programs()
     assert [call for call in slot.recorded() if "install" in call] == []
 
 
 def test_a_package_apt_doesnt_know_is_named(slot: Slot) -> None:
-    """apt-get install failing for a package it doesn't know fails the script, with apt's error, which names it."""
-    said = "Reading package lists...\\nBuilding dependency tree...\\nE: Unable to locate package nosuchpackage\\n"
-    result = slot.run({"packages": ["golang", "nosuchpackage"]}, APT_INSTALL_EXITS="100", APT_INSTALL_SAYS=said)
+    """
+    A package apt knows no package of that exact name for fails the script, which names it, before apt-get install
+    runs.
+    """
+    result = slot.run({"packages": ["golang", "nosuchpackage"]})
     assert result.returncode == 1
     assert Slot.last_line(result.stderr) == (
-        "runnerd-slot-contents: apt-get install failed for the packages golang, nosuchpackage (apt-get exited 100): "
-        "E: Unable to locate package nosuchpackage"
+        "runnerd-slot-contents: package nosuchpackage: apt knows no package of that exact name"
     )
-    assert slot.programs() == ["apt-get", "apt-get"]
+    assert slot.programs() == ["apt-get", "apt-cache"]
+
+
+@pytest.mark.parametrize(
+    "packages, cause",
+    [
+        # apt-get install would read these as a pattern, libzstd1's, and as golang to install.
+        (["libzstd.", "golang+"], "package libzstd.: apt knows no package of that exact name, nor golang+"),
+        (["golang", "g+"], "package g+: apt knows no package of that exact name"),
+    ],
+)
+def test_a_name_apt_would_read_as_more_than_a_name_is_refused(slot: Slot, packages: List[str], cause: str) -> None:
+    """
+    A name apt-get install would read as a pattern, or as a package to install or remove, isn't the name of a package
+    apt knows: the script refuses it before apt-get install runs, and names it.
+    """
+    result = slot.run({"packages": packages})
+    assert result.returncode == 1
+    assert Slot.last_line(result.stderr) == f"runnerd-slot-contents: {cause}"
+    assert [call for call in slot.recorded() if "install" in call] == []
+
+
+def test_a_name_with_plus_that_apt_knows_reaches_apt_as_it_is(slot: Slot) -> None:
+    """g++ is the name of a package apt knows: it reaches apt-get install as it is, after --."""
+    assert slot.run({"packages": ["g++"]}).returncode == 0
+    install = [call for call in slot.recorded() if "install" in call][0]
+    assert install[install.index("install") :] == ["install", "-y", "--", "g++"]
+
+
+def test_apt_get_install_that_fails_says_why_before_the_packages(slot: Slot) -> None:
+    """apt-get install that fails for another reason: its error comes first, then the packages, cut short."""
+    said = "Reading package lists...\\nE: Unable to correct problems, you have held broken packages.\\n"
+    packages = ["golang"] * 130
+    result = slot.run({"packages": packages}, APT_INSTALL_EXITS="100", APT_INSTALL_SAYS=said)
+    assert result.returncode == 1
+    cause = Slot.last_line(result.stderr)
+    assert cause.startswith(
+        "runnerd-slot-contents: apt-get install failed: apt-get exited 100: E: Unable to correct problems, you have "
+        "held broken packages. (packages: golang, golang"
+    )
+    assert cause.endswith("...)") and len(cause) < 400
 
 
 def test_an_image_that_doesnt_pull_is_named(slot: Slot) -> None:
@@ -297,7 +353,7 @@ def test_an_image_that_doesnt_pull_is_named(slot: Slot) -> None:
     result = slot.run(CONTENTS, DOCKER_FAILS=image)
     assert result.returncode == 1
     assert Slot.last_line(result.stderr) == (
-        f"runnerd-slot-contents: image {image} didn't pull (docker exited 1): "
+        f"runnerd-slot-contents: image {image} didn't pull: docker exited 1: "
         "Error response from daemon: manifest unknown"
     )
     assert [call[-1] for call in slot.recorded() if call[0] == "docker"] == CONTENTS["prepull_images"]
@@ -306,7 +362,7 @@ def test_an_image_that_doesnt_pull_is_named(slot: Slot) -> None:
 def test_only_what_the_contents_name_runs(slot: Slot) -> None:
     """Without repositories no key is fetched; without packages or repositories apt isn't run; images alone: docker."""
     assert slot.run({"packages": ["golang"]}).returncode == 0
-    assert slot.programs() == ["apt-get", "apt-get"]
+    assert slot.programs() == ["apt-get", "apt-cache", "apt-get"]
     assert slot.run({"prepull_images": ["postgres:18"]}).returncode == 0
     assert slot.programs() == ["docker"]
     assert slot.run({"apt_repositories": [RELEASE]}).returncode == 0
@@ -320,6 +376,7 @@ def test_only_what_the_contents_name_runs(slot: Slot) -> None:
         {"packages": ["$(touch PWNED)"]},
         {"packages": ["golang\nnodejs"]},
         {"packages": ["-oAPT::Get::AllowUnauthenticated=true"]},
+        {"packages": ["procps-"]},
         {"packages": "golang"},
         {"prepull_images": ["postgres:18 `touch PWNED`"]},
         {"prepull_images": ["--all-tags"]},
@@ -373,3 +430,114 @@ def test_the_script_checks_what_the_config_checks(tmp_path: pathlib.Path) -> Non
         assert loaded[name].pattern == pattern.pattern, name
     assert loaded["IMAGE_LENGTH"] == runnerd.CONTENTS_IMAGE_LENGTH
     assert loaded["REPOSITORY_KEYS"] == set(runnerd.AptRepository._fields)
+
+
+def test_a_missing_program_is_named(slot: Slot) -> None:
+    """A program that isn't there fails the script with a named error: what was done, the program, and why."""
+    result = slot.run({"apt_repositories": [RELEASE]}, without="curl")
+    assert result.returncode == 1
+    assert Slot.last_line(result.stderr) == (
+        "runnerd-slot-contents: repository infrahouse-release: its key didn't download: could not run curl: No such "
+        f"file or directory (from {RELEASE['key_url']})"
+    )
+    assert slot.programs() == []
+
+
+class Deb822Writer:  # pylint: disable=too-few-public-methods
+    """The script's Deb822 class, loaded from SLOT_CONTENTS_SCRIPT, with its error."""
+
+    def __init__(self, directory: pathlib.Path) -> None:
+        """
+        :param directory: where the script goes, to be loaded.
+        """
+        script = directory / "runnerd-slot-contents.py"
+        script.write_text(SLOT_CONTENTS_SCRIPT, encoding="utf-8")
+        loaded = runpy.run_path(str(script), run_name="slot_contents")
+        self.deb822 = loaded["Deb822"]
+        self.error = loaded["ContentsError"]
+
+
+@pytest.fixture(name="writer")
+def fixture_writer(tmp_path: pathlib.Path) -> Deb822Writer:
+    """
+    :return: the script's deb822 writer.
+    """
+    return Deb822Writer(tmp_path)
+
+
+def test_the_source_writer_writes_a_field_a_line(writer: Deb822Writer) -> None:
+    """A source is a line per field, its values apart by a space."""
+    text = writer.deb822().field("Types", "deb").field("Components", "main", "universe").text()
+    assert text == "Types: deb\nComponents: main universe\n"
+
+
+@pytest.mark.parametrize(
+    "name, values",
+    [
+        ("URIs", ["https://example.com/\nTypes: deb"]),
+        ("URIs", ["https://example.com/ https://evil.example.com/"]),
+        ("Components", ["main", "universe\nSigned-By: /etc/apt/trusted.gpg"]),
+        ("Components", ["main universe"]),
+        ("Suites", ["noble\n\nTypes: deb"]),
+        ("Suites", ["noble\t"]),
+        ("Suites", [""]),
+        ("Suites", [7]),
+        ("Suites", []),
+        ("Signed-By\nURIs", ["/etc/apt/keyrings/x.gpg"]),
+        ("Signed By", ["/etc/apt/keyrings/x.gpg"]),
+    ],
+)
+def test_the_source_writer_refuses_what_isnt_one_token(writer: Deb822Writer, name: str, values: List[object]) -> None:
+    """
+    The writer itself refuses a value with whitespace, a newline or nothing in it, one that would add a field or a
+    source, and a field name that isn't a word, whatever checked the values before it.
+    """
+    with pytest.raises(writer.error):
+        writer.deb822().field(name, *values)
+
+
+class FakeMultipass:  # pylint: disable=too-few-public-methods
+    """Multipass.run, for SlotContents.install: the transfers succeed, and the script says what the test gives it."""
+
+    def __init__(self, stderr: str) -> None:
+        """
+        :param stderr: what the script says on its standard error; it exits 1.
+        """
+        self.stderr = stderr
+
+    def run(self, *args: str, **_options: object) -> subprocess.CompletedProcess:
+        """
+        :param args: the multipass command.
+        :return: success for a transfer; the script's failure for an exec.
+        """
+        if args[0] == "exec":
+            return subprocess.CompletedProcess(list(args), 1, "", self.stderr)
+        return subprocess.CompletedProcess(list(args), 0, "", "")
+
+
+@pytest.mark.parametrize(
+    "document, kept",
+    [
+        ({"packages": ["golang"] * 130 + ["nosuchpackage-runnerd"]}, ["package nosuchpackage-runnerd", "exact name"]),
+        (
+            {
+                "apt_repositories": [
+                    {**RELEASE, "key_url": "https://release-noble.infrahouse.com/" + "k/" * 500 + "key"}
+                ]
+            },
+            [f"fingerprint {OTHER}, not {FINGERPRINT}"],
+        ),
+    ],
+)
+def test_the_host_error_keeps_what_failed(slot: Slot, document: dict, kept: List[str]) -> None:
+    """
+    With a long list of packages, or a long key URL, the error runnerd raises on the host still names what failed: the
+    script says it first, and the host keeps the start of its last line.
+    """
+    slot.keys(OTHER)
+    said = slot.run(document).stderr
+    contents = runnerd.SlotContents.from_config(document)
+    with pytest.raises(runnerd.SlotContentsError) as raised:
+        contents.install(FakeMultipass(said), "mac-1", 600)
+    for text in kept:
+        assert text in str(raised.value)

@@ -142,6 +142,8 @@ def test_image_references(config_path: Callable[..., str], image: str) -> None:
         ({"packages": ["-oAPT::Get::AllowUnauthenticated=true"]}, "isn't a Debian package name"),
         ({"packages": ["Golang"]}, "isn't a Debian package name"),
         ({"packages": ["g"]}, "isn't a Debian package name"),
+        # apt-get install reads a trailing - as a package to remove: procps-, procps.
+        ({"packages": ["procps-"]}, "'procps-' isn't a Debian package name"),
         # Images.
         ({"prepull_images": ["postgres:18\nalpine"]}, "isn't an image"),
         ({"prepull_images": ["postgres:18 alpine"]}, "isn't an image"),
