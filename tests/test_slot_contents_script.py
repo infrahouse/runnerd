@@ -16,28 +16,16 @@ import sys
 from typing import Dict, List, Optional
 
 import pytest
+from test_slot_contents import CONTENTS, RELEASE
 
 import runnerd
 from runnerd import SLOT_CONTENTS_SCRIPT
 
 pytestmark = pytest.mark.skipif(sys.platform == "win32", reason="runs the slot's script with bash stand-ins")
 
-FINGERPRINT = "F251F649638B680236DCF9BB8FF1CE88CA0D5F6D"
+FINGERPRINT = RELEASE["key_fingerprint"]
 OTHER = "0123456789ABCDEF0123456789ABCDEF01234567"
 SUBKEY = "9FE16843E31B285D557D9EB0C850D381D74A5437"
-RELEASE = {
-    "name": "infrahouse-release",
-    "url": "https://release-noble.infrahouse.com/",
-    "suite": "noble",
-    "components": ["main"],
-    "key_url": "https://release-noble.infrahouse.com/DEB-GPG-KEY-release-noble.infrahouse.com",
-    "key_fingerprint": FINGERPRINT,
-}
-CONTENTS = {
-    "apt_repositories": [RELEASE],
-    "packages": ["golang", "g++", "python3-virtualenv"],
-    "prepull_images": ["postgres:18", "registry.example.com:5000/team/app@sha256:" + "0" * 64],
-}
 # Between a recorded call's arguments: the values never hold it.
 SEPARATOR = "\x1f"
 # The stand-ins. Each records its name and arguments as a line of calls; apt-get records DEBIAN_FRONTEND as well.
@@ -356,7 +344,7 @@ def test_the_script_checks_the_values_again(slot: Slot, document: object) -> Non
     assert last_line(result.stderr).startswith("runnerd-slot-contents: ")
     assert slot.programs() == []
     assert not (slot.directory / "PWNED").exists() and not pathlib.Path("PWNED").exists()
-    assert list((slot.apt / "keyrings").iterdir()) == [] and list((slot.apt / "sources.list.d").iterdir()) == []
+    assert not list((slot.apt / "keyrings").iterdir()) and not list((slot.apt / "sources.list.d").iterdir())
 
 
 def test_the_script_removes_its_files_once_it_succeeds(slot: Slot) -> None:

@@ -34,7 +34,6 @@ from runnerd import (
     Config,
     Multipass,
     Slot,
-    SlotContents,
     build,
 )
 
@@ -147,7 +146,10 @@ def test_image_references(config_path, image: str) -> None:
         ({"apt_repositories": [repository(key_fingerprint="8FF1CE88CA0D5F6D")]}, "isn't a full fingerprint"),
         ({"apt_repositories": [repository(key_fingerprint="F251F649638B680236DCF9BB8FF1CE88CA0D5F6")]}, "full"),
         ({"apt_repositories": [repository(key_fingerprint="G251F649638B680236DCF9BB8FF1CE88CA0D5F6D")]}, "full"),
-        ({"apt_repositories": [repository(key_fingerprint="F251 F649 638B 6802 36DC F9BB 8FF1 CE88 CA0D 5F6D")]}, "full"),
+        (
+            {"apt_repositories": [repository(key_fingerprint="F251 F649 638B 6802 36DC F9BB 8FF1 CE88 CA0D 5F6D")]},
+            "full",
+        ),
         # URLs: https, and nothing a sources file or a shell would read as more.
         ({"apt_repositories": [repository(url="https://release-noble.infrahouse.com/'")]}, "isn't an https URL"),
         ({"apt_repositories": [repository(url='https://release-noble.infrahouse.com/"')]}, "isn't an https URL"),
@@ -273,7 +275,10 @@ def test_relaunch_installs_the_contents_at_every_launch(contents_cli, config_pat
     assert len(launches) == 2 and len(runs) == 2
     assert launches[0] < runs[0] < launches[1] < runs[1]
     assert transfers(cli, "mac-1") == [json.dumps(CONTENTS).encode(), SLOT_CONTENTS_SCRIPT.encode()] * 2
-    assert {cli.options[number]["timeout"] for number in runs} == {LAUNCH_TIMEOUT_SECONDS}
+    # What is left of LAUNCH_TIMEOUT_SECONDS after the transfers, in whole seconds: this test's clock is the real one.
+    assert all(
+        LAUNCH_TIMEOUT_SECONDS - 1 <= cli.options[number]["timeout"] <= LAUNCH_TIMEOUT_SECONDS for number in runs
+    )
 
 
 def test_a_relaunch_whose_contents_fail_is_a_failure_the_slot_retries(contents_cli, config_path):
@@ -368,8 +373,9 @@ def test_the_contents_share_their_time(slots, cli, config_path):
     assert [cli.options[number]["timeout"] for number in script_runs(cli)] == [CONTENTS_SECONDS - 20]
 
 
+@pytest.mark.usefixtures("slots")
 @pytest.mark.parametrize("platform", ["darwin", "win32"])
-def test_mac_and_windows_give_the_contents_a_launchs_time(slots, cli, config_path, monkeypatch, platform):
+def test_mac_and_windows_give_the_contents_a_launchs_time(cli, config_path, monkeypatch, platform):
     """On Mac and Windows, where nothing else in a build is bounded, the contents get LAUNCH_TIMEOUT_SECONDS."""
     monkeypatch.setattr(runnerd.sys, "platform", platform)
     assert build(Config(config_path(slots=1, **CONTENTS)), Multipass("multipass"), False) == 0
