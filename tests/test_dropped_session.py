@@ -121,7 +121,7 @@ def next_answer(answers: list, default: object = None) -> object:
 
 def make_slot(multipass, github) -> Slot:
     """A slot named mac-1 on the fakes, not draining."""
-    return Slot("mac-1", None, multipass, github, threading.Event())
+    return Slot("mac-1", SimpleNamespace(runner_prefix="mac"), multipass, github, threading.Event())
 
 
 @pytest.fixture(autouse=True)
@@ -345,9 +345,10 @@ def test_drain_ends_a_slot_whose_vm_is_off_while_multipass_list_fails(monkeypatc
 
     github.busy = busy
     multipass.runner, multipass.state = session_until_the_drain_asked, list_fails
-    slot = Slot("windows-1", SimpleNamespace(require_ac_power=False), multipass, github, draining)
+    config = SimpleNamespace(require_ac_power=False, runner_prefix="windows")
+    slot = Slot("windows-1", config, multipass, github, draining)
     slot.reset = lambda: events.append("reset")
-    pool = Pool(SimpleNamespace(require_ac_power=False), [slot], draining)
+    pool = Pool(config, [slot], draining)
     result: dict = {}
     serving = threading.Thread(target=lambda: result.update(code=pool.serve()), daemon=True)
     try:

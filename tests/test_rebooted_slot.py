@@ -371,7 +371,8 @@ class Slots:
         :param github: the fake GitHub, whose events get the slot's resets.
         :return: the slot.
         """
-        slot = Slot(SLOT, SimpleNamespace(require_ac_power=False), multipass, github, github.draining)
+        config = SimpleNamespace(require_ac_power=False, runner_prefix=SLOT.rpartition("-")[0])
+        slot = Slot(SLOT, config, multipass, github, github.draining)
         slot.reset = lambda: github.events.append("reset")
         return slot
 
