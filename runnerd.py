@@ -607,6 +607,15 @@ CREDENTIAL_FORMS = re.compile(
     r"|eyJ[A-Za-z0-9_-]*\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]*"
     r"|(?i:bearer)\s+[!-~]+"
 )
+# A runner is <runner_prefix>-<n>-<8 hex digits>, <n> its slot's number (see Slot.serve_one_job, LeftoverRunners).
+# GitHub documents no rule for the name of a self-hosted runner, generate-jitconfig's name included. It does for the
+# runners it hosts: 1 to 64 characters, letters, digits, ., - and _. runnerd keeps to that, and to a letter or a digit
+# first (both read 2026-12-21):
+# https://docs.github.com/en/rest/actions/self-hosted-runners#create-configuration-for-a-just-in-time-runner-for-an-organization
+# https://docs.github.com/en/rest/actions/hosted-runners#create-a-github-hosted-runner-for-an-organization
+RUNNER_NAME_LENGTH = 64
+RUNNER_PREFIX = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
+RUNNER_SUFFIX_DIGITS = 8
 # How much of GitHub's answer to a failed request an error carries.
 GITHUB_DETAIL_CHARACTERS = 500
 POWERSHELL = r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe"
@@ -1081,7 +1090,12 @@ class Config:  # pylint: disable=too-many-instance-attributes
             raw = json.load(config_file)
         here = os.path.dirname(os.path.abspath(path))
         self.org: str = raw["org"]
+        # Names the slots, <host>-1 to <host>-<slots>: with an image that carries built slots, the host they were built
+        # under.
         self.host: str = raw["host"]
+        # Names the runners, <runner_prefix>-<n>-<8 hex>, and no other host's in the organization: LeftoverRunners goes
+        # by it. Left out, it's host. A null isn't left out, and is refused below.
+        self.runner_prefix: str = raw.get("runner_prefix", self.host)
         self.multipass: str = raw["multipass"]
         self.slots: int = int(raw["slots"])
         self.cpus: int = int(raw.get("cpus", 4))
@@ -1107,6 +1121,8 @@ class Config:  # pylint: disable=too-many-instance-attributes
 
         if self.slots < 1:
             raise ValueError("slots must be at least 1")
+        self._check_runner_prefix("host", self.host)
+        self._check_runner_prefix("runner_prefix", self.runner_prefix)
         if not self.labels:
             raise ValueError("labels must name at least one label")
         if self.token_command is not None and not (
@@ -1151,6 +1167,26 @@ class Config:  # pylint: disable=too-many-instance-attributes
                 "such as a second line"
             )
         return token
+
+    def _check_runner_prefix(self, key: str, value: object) -> None:
+        """
+        Checks a prefix of the runners' names (see RUNNER_PREFIX). host is held to it when runner_prefix names the
+        runners, too: the key can then be left out again, and one rule covers both.
+
+        No rule is needed to tell one prefix from another: what follows it in a name, -<n>-<8 hex>, always has two
+        dashes, so a name splits in one way only (see LeftoverRunners).
+
+        :param key: host or runner_prefix, for the error.
+        :param value: its value.
+        :raises ValueError: when the value isn't a string of that form, or the last slot's runner would have a name of
+            more than RUNNER_NAME_LENGTH characters.
+        """
+        longest = RUNNER_NAME_LENGTH - len(f"-{self.slots}-") - RUNNER_SUFFIX_DIGITS
+        if not isinstance(value, str) or not RUNNER_PREFIX.fullmatch(value) or len(value) > longest:
+            raise ValueError(
+                f"{key}: {value!r} isn't a name for this host's runners (letters, digits and ._-, the first a letter "
+                f"or digit, {longest} at most with {self.slots} slots)"
+            )
 
     def _token_from_file(self) -> str:
         """
@@ -2182,8 +2218,12 @@ def on_ac_power() -> bool:
 
 class LeftoverRunners:
     """
-    This host's runners from an earlier run (<host>-<slot>-<8 hex>), which a run that was stopped at once, crashed or
-    lost power left registered, online or offline: their removal, in rounds (see watch()).
+    This host's runners from an earlier run (<runner_prefix>-<n>-<8 hex>, <n> the slot's number), which a run that was
+    stopped at once, crashed or lost power left registered, online or offline: their removal, in rounds (see watch()).
+
+    A runner with another prefix is another host's, whatever its slots are called: hosts booted from one image have the
+    same host, and slots of the same names. No prefix matches another's runners, one that begins with it included: <n>
+    has no dash, so a name's prefix is all that comes before its last two dashes.
 
     One that GitHub doesn't report busy is removed at once, so that no job reaches it before its slot is restored. A
     busy one is removed once its slot has been restored, which ends every runner in it, or once GitHub no longer
@@ -2195,8 +2235,9 @@ class LeftoverRunners:
 
     def __init__(self, config: Config, github: GitHub):
         self.github = github
-        # The slot's name is the first group.
-        self.pattern = re.compile(f"({re.escape(config.host)}-\\d+)-[0-9a-f]{{8}}")
+        self.host = config.host
+        # The slot's number is the first group.
+        self.pattern = re.compile(f"{re.escape(config.runner_prefix)}-(\\d+)-[0-9a-f]{{{RUNNER_SUFFIX_DIGITS}}}")
         # The leftovers not removed yet, by ID: their name, slot, and whether GitHub's listing said they were busy
         # (until the first round has used that). None until GitHub has listed them.
         self.pending: Optional[Dict[int, dict]] = None
@@ -2279,13 +2320,14 @@ class LeftoverRunners:
             if match is None or runner["name"] in self.github.registered or runner["id"] in self.removed:
                 continue
             busy = bool(runner["busy"])
-            leftovers[runner["id"]] = {"name": runner["name"], "slot": match.group(1), "listed_busy": busy}
+            slot = f"{self.host}-{match.group(1)}"
+            leftovers[runner["id"]] = {"name": runner["name"], "slot": slot, "listed_busy": busy}
             LOG.info(
                 "leftover runner %s (runner %d) is %s%s",
                 runner["name"],
                 runner["id"],
                 runner["status"],
-                f" and busy: removing it once {match.group(1)} is restored" if busy else "",
+                f" and busy: removing it once {slot} is restored" if busy else "",
             )
         return leftovers
 
@@ -2395,12 +2437,14 @@ class Slot(threading.Thread):
 
     def serve_one_job(self) -> None:
         """
-        Registers a one-job runner, runs it in the slot until it exits, and deregisters it.
+        Registers a one-job runner, <runner_prefix>-<n>-<8 hex> with the slot's number for <n>, runs it in the slot
+        until it exits, and deregisters it.
 
         :raises MultipassError: when the runner can't be started in the slot.
         :raises GitHubError: when GitHub can't register or deregister it.
         """
-        runner_name = f"{self.slot}-{uuid.uuid4().hex[:8]}"
+        number = self.slot.rpartition("-")[2]
+        runner_name = f"{self.config.runner_prefix}-{number}-{uuid.uuid4().hex[:RUNNER_SUFFIX_DIGITS]}"
         runner_id, jit_config = self.github.jit_config(runner_name)
         LOG.info("[%s] registered %s (runner %d): waiting for a job", self.slot, runner_name, runner_id)
         with self.lock:
