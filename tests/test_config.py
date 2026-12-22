@@ -38,9 +38,11 @@ def test_cloud_init_by_its_full_path(config_path: Callable[..., str], tmp_path: 
 
 @pytest.mark.parametrize("example", ["mac.json", "windows.json", "ec2.json"])
 def test_example_configs_load(example: str) -> None:
-    """Each example config is one runnerd takes."""
+    """Each example config is one runnerd takes. None names a runner_prefix: its host names its runners."""
     config = Config(str(REPOSITORY / example))
     assert config.slot_names()[0] == f"{config.host}-1"
+    assert "runner_prefix" not in json.loads((REPOSITORY / example).read_text(encoding="utf-8"))
+    assert config.runner_prefix == config.host
 
 
 def test_ec2_example() -> None:
@@ -143,6 +145,60 @@ def test_config_rejects(config_path, settings, message):
     """Settings runnerd can't work with are refused when the config loads."""
     with pytest.raises(ValueError, match=message):
         Config(config_path(**settings))
+
+
+def test_runner_prefix_left_out_is_the_host(config_path: Callable[..., str]) -> None:
+    """Without runner_prefix, host names the runners, as it did before the key."""
+    config = Config(config_path())
+    assert (config.host, config.runner_prefix) == ("mac", "mac")
+
+
+def test_runner_prefix_leaves_the_slots_names(config_path: Callable[..., str]) -> None:
+    """runner_prefix names the runners alone: the slots, which are an image's instances, keep host's names."""
+    config = Config(config_path(runner_prefix="i-0123456789abcdef0"))
+    assert config.runner_prefix == "i-0123456789abcdef0"
+    assert config.slot_names() == ["mac-1", "mac-2"]
+
+
+@pytest.mark.parametrize("key", ["host", "runner_prefix"])
+@pytest.mark.parametrize("name", ["m", "7", "Mac", "mac-", "mac-1", "mac.example_com", "i-0123456789abcdef0", "m" * 53])
+def test_names_a_runner_can_have(config_path: Callable[..., str], key: str, name: str) -> None:
+    """Letters, digits and ._-, the first a letter or digit: host and runner_prefix take them, up to the length."""
+    assert getattr(Config(config_path(**{key: name})), key) == name
+
+
+@pytest.mark.parametrize("key", ["host", "runner_prefix"])
+@pytest.mark.parametrize(
+    "name",
+    ["", " ", "mac 1", " mac", "mac\n", "-mac", ".mac", "_mac", "mac/1", "mac:1", "m\u00e4c", "mac-\u0661", 5, ["mac"]],
+)
+def test_names_a_runner_cant_have(config_path: Callable[..., str], key: str, name: object) -> None:
+    """Anything but a string of those characters is refused when the config loads, and the error names the key."""
+    with pytest.raises(ValueError, match=f"^{key}: .* isn't a name"):
+        Config(config_path(**{key: name}))
+
+
+@pytest.mark.parametrize("key", ["host", "runner_prefix"])
+@pytest.mark.parametrize("slots, longest", [(1, 53), (9, 53), (10, 52), (100, 51)])
+def test_longest_runner_name(config_path: Callable[..., str], key: str, slots: int, longest: int) -> None:
+    """
+    The longest runner name, the last slot's (<runner_prefix>-<slots>-<8 hex>), has 64 characters at most: how long
+    host and runner_prefix may be depends on the number of slots.
+    """
+    Config(config_path(slots=slots, **{key: "m" * longest}))
+    with pytest.raises(ValueError, match=f"^{key}: .* {longest} at most"):
+        Config(config_path(slots=slots, **{key: "m" * (longest + 1)}))
+
+
+def test_null_runner_prefix_is_refused(config_path: Callable[..., str]) -> None:
+    """
+    A runner_prefix of null isn't one left out: whatever wrote it had no name for the host. Taken for host, it would
+    have the hosts of one image remove each other's runners.
+    """
+    path = pathlib.Path(config_path())
+    path.write_text(json.dumps({**json.loads(path.read_text(encoding="utf-8")), "runner_prefix": None}), "utf-8")
+    with pytest.raises(ValueError, match="^runner_prefix: None isn't a name"):
+        Config(str(path))
 
 
 def test_token_from_file(config_path, tmp_path):
