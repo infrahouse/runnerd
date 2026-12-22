@@ -126,7 +126,8 @@ other keys have defaults.
 | Key | Meaning |
 | --- | --- |
 | `org` | The GitHub organization the runners register with. |
-| `host` | Names the slots (`<host>-1`, `<host>-2`, ...) and their runners. Unique per host. |
+| `host` | Names the slots: `<host>-1`, `<host>-2`, ... Names their runners too, unless `runner_prefix` does. |
+| `runner_prefix` | Names the runners: `<runner_prefix>-<n>-<8 hex>`, `<n>` the slot's number; `host` if left out. |
 | `multipass` | Full path of the `multipass` CLI. |
 | `slots`, `cpus`, `memory`, `disk` | How many slots, and each one's size: 4 CPUs, `16G` and `60G` if left out. |
 | `image` | The Multipass image; `noble` if left out. |
@@ -140,6 +141,18 @@ other keys have defaults.
 | `apt_repositories` | apt repositories to add to the slots, each with its key's fingerprint (see Slot contents). |
 | `packages` | Debian packages to install in the slots, from Ubuntu's archive and `apt_repositories`. |
 | `prepull_images` | Images to pull into the slots, so that a job doesn't. |
+
+`runner_prefix`, or `host` without it, must be unique per host in the organization: at start, runnerd removes the
+runners under that name that it didn't register (see Operating). A host needs `runner_prefix` when its slots come from
+an image that other hosts boot too (see What goes where on a Linux host).
+
+The config doesn't load unless both keys are letters, digits, `.`, `_` and `-`, with a letter or a digit first, and
+short enough for a runner's name to have 64 characters at most: 53 with up to 9 slots, 52 with 10 to 99. GitHub
+documents no rule for a self-hosted runner's name. For the [runners it hosts][runner-name] it documents these
+characters, and 1 to 64 of them (read 2026-12-21). Multipass takes less in a slot's name: letters, digits and `-`, a
+letter first.
+
+[runner-name]: https://docs.github.com/en/rest/actions/hosted-runners#create-a-github-hosted-runner-for-an-organization
 
 `token_command` is a list of strings: the program, by its full path, then its arguments. It gets 60 s each time.
 
@@ -629,7 +642,8 @@ root too.
    ```
 
    In `/etc/runnerd/runnerd.json`, set `org`, and set `host`, which names the slots and their runners: no two hosts
-   of the organization may share it. In `token_command`, put the App's ID and its key's ARN in place of the
+   of the organization may share it. Leave `runner_prefix` out: it's for hosts booted from an image that carries built
+   slots (see What goes where on a Linux host). In `token_command`, put the App's ID and its key's ARN in place of the
    placeholders, and the organization after `--org`. Then check the command (GitHub token, above): it must print a
    number and `works`. A host without the App stores a fine-grained token instead (GitHub token, above), and its
    config has `token_file` in place of `token_command`. The config's `apt_repositories`, `packages` and
@@ -715,6 +729,10 @@ config and the token: `build` needs a config, but never reads the token or runs 
 - The config that `run` reads must name the slots that `build` built: the same `host` and `slots`. `cpus`, `memory`,
   `disk`, `image`, `cloud_init`, `apt_repositories`, `packages` and `prepull_images` matter only when a slot is
   launched: at `build`, and for every job with `reset: "relaunch"`.
+- Hosts booted from one image all have that image's slots, and Multipass can't rename an instance. So each host's
+  config keeps the `host` that the slots were built under, and sets `runner_prefix` to something no other host has: on
+  EC2, the instance's ID, which InfraHouse's Puppet role for these hosts writes. Without it, the hosts' runners share
+  one name, and each host removes the others' runners as leftovers of its own.
 - The slots' contents are in the built slots: `build` installs them, from the config it reads. So an image that
   carries the built slots is built with the pool's config, its `apt_repositories`, `packages` and `prepull_images` as
   the pool's hosts are to have them. With `reset: "snapshot"`, as in `ec2.json`, `run` doesn't apply them: a host
@@ -756,11 +774,37 @@ config and the token: `build` needs a config, but never reads the token or runs 
   in it, for every job, instead of restoring the snapshot. It's slower (minutes per job). Use it only if the host's
   Multipass can't snapshot.
 - `runnerd.py destroy --config <host>.json` deletes the slots.
+- runnerd removes only runners under its config's `runner_prefix` (or `host`, without one). So nothing of runnerd's
+  removes those a host left under an earlier `runner_prefix`, or those of a host that is gone without draining.
+  - Stop runnerd before you change `runner_prefix`, and let it drain: it then leaves no runner. An idle one left online
+    can take a job, which ends when the next `run` restores its slot.
+  - Once its slot is restored, or its host is gone, such a runner is offline and takes no job, and GitHub removes it in
+    the end. Its [documentation][remove-runners] (read 2026-12-21) says that an ephemeral runner is removed after more
+    than 1 day without a connection, and a self-hosted runner after more than 14 days; and that a just-in-time runner,
+    as runnerd's are, is removed if it never runs a job, without saying when.
+  - To remove them at once, list the runners under the old name, as an organization owner whose `gh` has the
+    `admin:org` scope, or with `GH_TOKEN` set to a token as in GitHub token:
+
+    ```bash
+    PREFIX='<old runner_prefix>' gh api --paginate 'orgs/<org>/actions/runners?per_page=100' --jq '
+        .runners[] | select((.name | capture("^(?<prefix>.+)-[0-9]+-[0-9a-f]{8}$").prefix) == env.PREFIX)
+        | [.id, .name, .status, .busy] | @tsv'
+    ```
+
+    One that is online still runs in a slot somewhere: find out where first. Remove each of the others by its ID, the
+    first column. GitHub can refuse one that it still reports busy: try again later.
+
+    ```bash
+    gh api --method DELETE 'orgs/<org>/actions/runners/<id>'
+    ```
+
+[remove-runners]: https://docs.github.com/en/actions/how-tos/manage-runners/self-hosted-runners/remove-runners
 
 What runnerd does on its own, and logs:
 
-- At start, runnerd removes this host's runners from an earlier run (named `<host>-<slot>-<8 hex>`), which a run that
-  was stopped at once, crashed or lost power left registered. One that GitHub doesn't report busy goes at once, online
+- At start, runnerd removes this host's runners from an earlier run, which a run that was stopped at once, crashed or
+  lost power left registered. It knows them by their name alone: `<runner_prefix>-<n>-<8 hex>`, `<n>` the slot's
+  number (`<host>-<n>-<8 hex>` without a `runner_prefix`). One that GitHub doesn't report busy goes at once, online
   or offline, so that no job reaches it before its slot is restored. A busy one goes once runnerd has restored its
   slot, which ends it, or once GitHub no longer reports it busy. If GitHub refuses a removal, or doesn't answer,
   runnerd logs it and tries again a minute later, or as soon as a slot is restored; no slot waits for it. Once it has
