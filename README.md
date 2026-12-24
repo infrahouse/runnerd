@@ -820,8 +820,9 @@ The exit code is 0 only when the image is there. A step that fails ends the run 
 - No file has the output's name, unless an earlier run left one, which is untouched: the output gets its name only
   once the image is whole, its bytes are on the disk, and the slot is deleted.
 - The run's own file beside the output is removed. A run never writes to, publishes or removes a file that it didn't
-  create: not one an earlier run left, and not a link. A run that is killed leaves its `.partial` file, which nothing
-  reads: remove it.
+  create: not one an earlier run left, and not a link. `qemu-img` is given the file as the run has it open, not the
+  file's path, so a path that names something else by then is never written through; and what is renamed is the
+  run's file, or nothing. A run that is killed leaves its `.partial` file, which nothing reads: remove it.
 - The slot is left as it is, to be looked into, as `build` leaves one: `multipass list` says whether it is there,
   and `multipass exec runnerd-slot-image -- <command>` boots it and runs a command in it. The next `slot-image` deletes
   it first.
@@ -834,11 +835,13 @@ Before it builds anything, `slot-image` refuses:
 - a host that isn't Linux, or a user that isn't root. It says so on standard error before it reads the config or
   opens its log, so that nothing is written elsewhere;
 - a `--log` that names the image's file, as the same path, as another spelling of it, or as a link to it: the log
-  would be written into the image. Said on standard error too, before the log is opened. The config and its
-  cloud-init file are held apart from the output the same way: the image would replace them;
-- an output that names no file (it ends in a slash, or in `.` or `..`), or whose directory isn't there. The directory
-  is the one the file system finds, links followed as they come: where `d/link` is a link, `d/link/../out` is not
-  `d/out`;
+  would be written into the image. Said on standard error too, before the log is opened. The config, its cloud-init
+  file and the lock's file are held apart from the output the same way: the image would replace them;
+- an output, or a log, that names no file (it ends in a slash, or in `.` or `..`), or whose directory isn't there.
+  The directory is the one the file system finds, links followed as they come: where `d/link` is a link,
+  `d/link/../out` is not `d/out`, and where `d/missing` isn't there, `d/missing/../out` is no file at all. Each path
+  is resolved once, and the result is what is compared, opened and renamed. An output whose name is a directory's, a
+  device's, a pipe's or a socket's is refused too; one that is a link is replaced itself, not what it leads to;
 - a host without `/usr/bin/qemu-img` (it names the package), and a cloud-init file it can't read;
 - a host where another `slot-image` holds the lock.
 

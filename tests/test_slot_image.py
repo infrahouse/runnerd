@@ -21,7 +21,7 @@ import stat
 import subprocess
 import sys
 import threading
-from typing import Callable, Dict, List, Optional, Set
+from typing import Callable, Dict, Iterator, List, Optional, Set
 
 import pytest
 from conftest import BASE_SETTINGS, FakeMultipassCLI
@@ -438,7 +438,15 @@ with runnerd.SlotImageLock(sys.argv[1]):
 """
 
 
-class ImageHost(FakeSlots):  # pylint: disable=too-many-instance-attributes
+def open_bytes(path: str) -> bytes:
+    """
+    :param path: a file.
+    :return: what it holds.
+    """
+    return pathlib.Path(path).read_bytes()
+
+
+class ImageHost(FakeSlots):  # pylint: disable=too-many-instance-attributes,too-many-public-methods
     """
     A Linux host that makes the slot image, as root, behind a FakeMultipassCLI. Besides FakeSlots' launches, it has a
     start that boots the slot, the contents' and the clean-up's scripts, a qemu-img, slot-image's lock, and Multipass's
@@ -446,8 +454,9 @@ class ImageHost(FakeSlots):  # pylint: disable=too-many-instance-attributes
     multipass and qemu-img, in order, and timeouts the time each was given.
 
     A launch writes the slot's disk as "disk <n>: uncleaned", <n> counting the host's launches; the clean-up, when it
-    cleans, makes that "cleaned"; and qemu-img writes "qcow2 of " and the disk's bytes into the file it is given,
-    through whatever that path names, as qemu-img does. So an image says which slot it came from, and in what state.
+    cleans, makes that "cleaned"; and qemu-img writes "qcow2 of " and the disk's bytes into the file it is given, as
+    qemu-img does (see write()). So an image says which slot it came from, and in what state. exports has the options
+    qemu-img was run with.
 
     - contents: what the contents' script answers: its exit code, standard output and standard error.
     - clean_up: what the clean-up's script answers; cleans: whether it cleans the disk.
@@ -492,6 +501,7 @@ class ImageHost(FakeSlots):  # pylint: disable=too-many-instance-attributes
         self.exported: Optional[bytes] = None
         self.writes = True
         self.stubborn = False
+        self.exports: List[dict] = []
         self.unbroken = cli.answer
         cli.answer = self.answer  # type: ignore[method-assign]
         cli.handlers["start"] = self.start
@@ -503,6 +513,7 @@ class ImageHost(FakeSlots):  # pylint: disable=too-many-instance-attributes
         monkeypatch.setattr(runnerd, "SLOT_IMAGE_LOCK", str(self.lock))
         monkeypatch.setattr(runnerd.sys, "platform", "linux")
         monkeypatch.setattr(runnerd.os, "geteuid", lambda: 0, raising=False)
+        monkeypatch.setattr(runnerd.subprocess, "run", self.run)
 
     def answer(self, args: List[str]) -> Answer:
         """
@@ -533,9 +544,7 @@ class ImageHost(FakeSlots):  # pylint: disable=too-many-instance-attributes
         if "export" in self.breaks or not os.path.isfile(disk):
             return 1, "", f"qemu-img: warning: a line before\nqemu-img: Could not open '{disk}': the test broke it\n"
         if self.writes:
-            image = self.exported if self.exported is not None else b"qcow2 of " + pathlib.Path(disk).read_bytes()
-            with open(target, "wb") as written:
-                written.write(image)
+            self.write(target, self.exported if self.exported is not None else b"qcow2 of " + open_bytes(disk))
         return 0, "", ""
 
     def delete(self, args: List[str]) -> Answer:
@@ -600,6 +609,25 @@ class ImageHost(FakeSlots):  # pylint: disable=too-many-instance-attributes
         """
         return [self.step(argv, number) for number, argv in enumerate(self.ran)]
 
+    def run(self, argv: List[str], **options: object) -> subprocess.CompletedProcess:
+        """
+        subprocess.run, for runnerd: the fake multipass's, which keeps the options qemu-img was run with.
+
+        :param argv: the program and its arguments.
+        :param options: subprocess.run's options.
+        :return: what the program would have returned.
+        """
+        if argv[0] == str(self.qemu_img):
+            self.exports.append(options)
+        return self.cli.run(argv, **options)
+
+    def staging(self) -> pathlib.Path:
+        """
+        :return: the run's staging file: the one file beside the output that is named as one.
+        """
+        (name,) = self.staged()
+        return self.output.parent / name
+
     def staged(self) -> List[str]:
         """
         :return: the files beside the output that are named as a run's staging file is: <output>.<8 hex>.partial.
@@ -650,6 +678,25 @@ class ImageHost(FakeSlots):  # pylint: disable=too-many-instance-attributes
             "delete": "delete" if "launch" in earlier else "leftover's delete",
         }
         return steps.get(args[0], args[0])
+
+    @staticmethod
+    def write(target: str, image: bytes) -> None:
+        """
+        Writes an image as qemu-img writes its target. Where the target is a descriptor that qemu-img's process has
+        inherited, /proc/self/fd/<n>, the bytes go into that open file, whatever its path names by now: the stand-in
+        runs in runnerd's own process, where the descriptor is the same. Where the target is a path, they go through
+        the path, into the file that is there or the one a link names.
+
+        :param target: qemu-img's last argument.
+        :param image: what it writes.
+        """
+        inherited = re.fullmatch(r"/proc/self/fd/(\d+)", target)
+        if inherited:
+            os.ftruncate(int(inherited.group(1)), 0)
+            os.pwrite(int(inherited.group(1)), image, 0)
+        else:
+            with open(target, "wb") as written:
+                written.write(image)
 
     def takes(self, argv: List[str], _timeout: Optional[float]) -> float:
         """
@@ -719,7 +766,10 @@ def test_the_whole_run_command_by_command(host: ImageHost, cli: FakeMultipassCLI
         ([str(host.qemu_img), *SLOT_IMAGE_CONVERT, disk, export[-1]], SLOT_IMAGE_EXPORT_SECONDS),
         ([M, "delete", "--purge", N], PURGE_SECONDS),
     ]
-    assert re.fullmatch(re.escape(str(host.output)) + r"\.[0-9a-f]{8}\.partial", export[-1])
+    # qemu-img is told to write the file that the run has open, which it inherits: not that file's path.
+    inherited = re.fullmatch(r"/proc/self/fd/(\d+)", export[-1])
+    assert inherited and host.exports[0]["pass_fds"] == (int(inherited.group(1)),)
+    assert host.exports[0]["stdin"] == subprocess.DEVNULL and host.exports[0]["capture_output"] is True
     assert host.names() == [
         "list",
         "leftover's delete",
@@ -862,8 +912,7 @@ def test_the_image_s_size_in_gigabytes(host: ImageHost, log: pytest.LogCaptureFi
     """The image's size is logged in bytes and in GB, as EC2's 1.68 GB: here a file of that size with nothing in it."""
 
     def convert_sparse(args: List[str]) -> Answer:
-        with open(args[-1], "wb") as written:
-            written.truncate(1_682_000_000)
+        os.ftruncate(int(args[-1].rsplit("/", 1)[1]), 1_682_000_000)
         return 0, "", ""
 
     host.cli.programs[str(host.qemu_img)] = convert_sparse
@@ -882,12 +931,12 @@ def test_an_earlier_image_is_replaced_once_the_new_one_is_whole(host: ImageHost)
 
     def convert_and_look(args: List[str]) -> Answer:
         answer = convert(args)
-        seen.append((host.output.read_bytes(), pathlib.Path(args[-1]).read_bytes(), host.staged()))
+        seen.append((host.output.read_bytes(), host.staging().read_bytes()))
         return answer
 
     host.cli.programs[str(host.qemu_img)] = convert_and_look
     assert host.make() == 0
-    assert seen == [(b"an earlier image\n", IMAGE, [pathlib.Path(host.ran[-2][-1]).name])]
+    assert seen == [(b"an earlier image\n", IMAGE)]
     assert host.output.read_bytes() == IMAGE
     assert host.beside() == []
 
@@ -1046,7 +1095,8 @@ def test_an_export_that_runs_out_of_its_time_is_killed_at_its_bound(
 
     def written_half(argv: List[str]) -> float:
         if host.step(argv) == "export":
-            pathlib.Path(argv[-1]).write_bytes(b"what qemu-img had written when it was killed\n")
+            host.write(argv[-1], b"what qemu-img had written when it was killed\n")
+            assert host.staging().read_bytes() == b"what qemu-img had written when it was killed\n"
         return 0.0
 
     host.seconds = written_half
@@ -1581,6 +1631,67 @@ def test_the_staging_file_is_created_exclusively_or_not_at_all(
     assert taken.is_symlink() is (link == "symbolic")
 
 
+@pytest.mark.parametrize(
+    "swapped_for",
+    ["a hard link to the earlier image", "a symbolic link to the earlier image", "another file", "nothing"],
+)
+@pytest.mark.parametrize("step", ["launch", "contents", "start", "clean-up", "stop"])
+def test_a_staging_path_swapped_during_the_build_never_redirects_the_export(
+    host: ImageHost, log: pytest.LogCaptureFixture, step: str, swapped_for: str
+) -> None:
+    """
+    The run creates its staging file before it builds the slot, and minutes pass before qemu-img writes. If the path
+    is made to name something else in between, a link to the earlier image, another file or nothing, qemu-img still
+    writes the file that the run has open: it is given that file, not the path, so nothing goes through the path. The
+    earlier image and the other file are as they were. And since the path no longer names the run's export, nothing
+    is published, and the run removes nothing that it didn't create.
+    """
+    host.output.write_bytes(b"an earlier image\n")
+    earlier = host.output.stat().st_ino
+    swapped: List[pathlib.Path] = []
+    seconds = host.seconds
+
+    def swap_the_path(argv: List[str]) -> float:
+        if host.step(argv) == step and not swapped:
+            staged = host.staging()
+            swapped.append(staged)
+            staged.unlink()
+            if swapped_for == "a hard link to the earlier image":
+                os.link(host.output, staged)
+            elif swapped_for == "a symbolic link to the earlier image":
+                staged.symlink_to(host.output.name)
+            elif swapped_for == "another file":
+                staged.write_bytes(b"someone's file\n")
+        return seconds(argv)
+
+    host.seconds = swap_the_path
+    assert host.make(**CONTENTS) == 1
+    assert host.names()[-1] == "export"
+    assert host.output.read_bytes() == b"an earlier image\n"
+    assert host.output.stat().st_ino == earlier
+    assert "isn't the file this run created any more: it isn't published" in log.text
+    assert host.beside() == ([] if swapped_for == "nothing" else [swapped[0].name])
+    if swapped_for == "another file":
+        assert swapped[0].read_bytes() == b"someone's file\n"
+    elif swapped_for != "nothing":
+        assert swapped[0].read_bytes() == b"an earlier image\n"
+    assert host.cli.instances[N] == "Stopped"
+
+
+def test_qemu_img_is_given_the_open_file_not_its_path(host: ImageHost) -> None:
+    """
+    qemu-img's target is the staging file as the run has it open: its process inherits the descriptor (pass_fds), and
+    is told /proc/self/fd/<that descriptor>. The staging file's path is in none of its arguments.
+    """
+    assert host.make() == 0
+    (options,) = host.exports
+    export = host.ran[host.names().index("export")]
+    (descriptor,) = options["pass_fds"]
+    assert export[-1] == f"/proc/self/fd/{descriptor}"
+    assert not [argument for argument in export if ".partial" in argument]
+    assert host.output.read_bytes() == IMAGE
+
+
 def test_an_export_that_cant_be_synced_is_no_image(
     host: ImageHost, log: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1625,7 +1736,7 @@ def test_a_staging_file_that_was_replaced_is_not_published(
 
     def convert_then_replace(args: List[str]) -> Answer:
         answer = convert(args)
-        staged = pathlib.Path(args[-1])
+        staged = host.staging()
         staged.unlink()
         if replaced_with == "another file":
             staged.write_bytes(b"not this run's export\n")
@@ -1740,6 +1851,71 @@ def test_an_output_that_names_no_file_is_refused(
     assert host.beside() == []
 
 
+class Decoy:  # pylint: disable=too-few-public-methods
+    """d/out, an unrelated file, with d/a-file beside it and no d/missing: what a mistaken path would land on."""
+
+    def __init__(self, directory: pathlib.Path) -> None:
+        """
+        :param directory: where d goes.
+        """
+        self.directory = directory / "d"
+        self.directory.mkdir()
+        (self.directory / "a-file").write_bytes(b"a file\n")
+        (self.directory / "out").write_bytes(b"not the output\n")
+
+    def through(self, middle: str) -> str:
+        """
+        :param middle: missing or a-file.
+        :return: d/<middle>/../out: no file's path, since <middle> is no directory.
+        """
+        return os.path.join(str(self.directory), middle, "..", "out")
+
+    def untouched(self) -> bool:
+        """
+        :return: whether d holds what it held, and d/out what it held.
+        """
+        names = sorted(entry.name for entry in self.directory.iterdir())
+        return names == ["a-file", "out"] and (self.directory / "out").read_bytes() == b"not the output\n"
+
+
+@pytest.mark.parametrize("which", ["the output", "the log"])
+@pytest.mark.parametrize("middle", ["missing", "a-file"])
+def test_a_path_through_what_is_no_directory_is_refused(
+    host: ImageHost,
+    command: Callable[..., int],
+    capsys: pytest.CaptureFixture,
+    tmp_path: pathlib.Path,
+    middle: str,
+    which: str,
+) -> None:
+    """
+    d/missing/../out, where d/missing isn't there, and d/a-file/../out, where it is a file: opening either fails, and
+    tidying it as text, or following its links without looking, makes d/out of it, which is another file. As the
+    output or as the log, such a path is refused before anything is opened or run, and d/out is as it was.
+    """
+    decoy = Decoy(tmp_path)
+    path = decoy.through(middle)
+    arguments = ["slot-image", "--config", host.config()]
+    arguments += ["--output", path] if which == "the output" else ["--output", str(host.output), "--log", path]
+    assert command(*arguments) == 1
+    refusal = f"runnerd: no slot image: {which}'s directory, {os.path.dirname(path)}, isn't there"
+    assert refusal in capsys.readouterr().err
+    assert decoy.untouched()
+    assert not host.ran and not host.output.exists() and host.beside() == []
+
+
+@pytest.mark.parametrize("middle", ["missing", "a-file"])
+def test_an_output_through_what_is_no_directory_is_refused_without_the_command_line(
+    host: ImageHost, log: pytest.LogCaptureFixture, tmp_path: pathlib.Path, middle: str
+) -> None:
+    """The same for SlotImage.make() itself, which resolves the output it is given: nothing runs, d/out stays."""
+    decoy = Decoy(tmp_path)
+    path = decoy.through(middle)
+    assert runnerd.slot_image(host.config(), path) == 1
+    assert f"no slot image: the output's directory, {os.path.dirname(path)}, isn't there" in log.text
+    assert decoy.untouched() and not host.ran
+
+
 def test_an_output_with_no_directory_is_refused_before_the_build(
     host: ImageHost, log: pytest.LogCaptureFixture
 ) -> None:
@@ -1751,6 +1927,18 @@ def test_an_output_with_no_directory_is_refused_before_the_build(
     assert host.make() == 1
     assert f"no slot image: the output, {host.output}, is a directory" in log.text
     assert not host.ran
+
+
+def test_an_output_that_is_there_and_is_no_file_is_refused(host: ImageHost, log: pytest.LogCaptureFixture) -> None:
+    """
+    An output's name that a pipe has, or a device or a socket: the image would take its place, as it takes a file's.
+    Refused before the build, and the pipe is still there.
+    """
+    os.mkfifo(host.output)
+    assert host.make() == 1
+    assert f"no slot image: the output, {host.output}, is there and is no file" in log.text
+    assert not host.ran
+    assert stat.S_ISFIFO(os.lstat(host.output).st_mode) and host.beside() == []
 
 
 def test_an_output_that_is_a_link_is_replaced_itself(host: ImageHost) -> None:
@@ -1772,10 +1960,11 @@ def test_an_output_that_is_a_link_is_replaced_itself(host: ImageHost) -> None:
 
 
 @pytest.fixture(name="command")
-def fixture_command(host: ImageHost, monkeypatch: pytest.MonkeyPatch) -> Callable[..., int]:
+def fixture_command(host: ImageHost, monkeypatch: pytest.MonkeyPatch) -> Iterator[Callable[..., int]]:
     """
-    `runnerd.py`, from the command line, on the host. The log's handler is closed as soon as main() has made it: here
-    the log is pytest's.
+    `runnerd.py`, from the command line, on the host. The log's handler is the one main() makes, a real one, which
+    writes runnerd's log where main() tells it to: here it is on runnerd's logger for the test, not on the root one,
+    which is pytest's.
 
     :return: a function that runs runnerd.py with its arguments, and returns the exit code: main()'s, or the one it
         exited with.
@@ -1783,10 +1972,16 @@ def fixture_command(host: ImageHost, monkeypatch: pytest.MonkeyPatch) -> Callabl
     # main() replaces both hooks (UncaughtErrors.install): put back after the test.
     monkeypatch.setattr(sys, "excepthook", sys.excepthook)
     monkeypatch.setattr(threading, "excepthook", threading.excepthook)
+    logger = logging.getLogger("runnerd")
+    level = logger.level
+    attached: List[logging.Handler] = []
 
     def configure(**options: object) -> None:
+        logger.setLevel(options["level"])  # type: ignore[arg-type]
         for handler in options["handlers"]:  # type: ignore[attr-defined]
-            handler.close()
+            handler.setFormatter(logging.Formatter(options["format"]))
+            logger.addHandler(handler)
+            attached.append(handler)
 
     monkeypatch.setattr(runnerd.logging, "basicConfig", configure)
 
@@ -1798,7 +1993,11 @@ def fixture_command(host: ImageHost, monkeypatch: pytest.MonkeyPatch) -> Callabl
             return int(exited.code)  # type: ignore[arg-type]
 
     assert host.ran == []
-    return run
+    yield run
+    logger.setLevel(level)
+    for handler in attached:
+        logger.removeHandler(handler)
+        handler.close()
 
 
 def test_slot_image_from_the_command_line(host: ImageHost, command: Callable[..., int]) -> None:
@@ -1960,7 +2159,8 @@ def test_a_log_that_is_the_image_is_refused_before_it_is_opened(
     before = sorted(path.name for path in host.output.parent.iterdir())
     assert command("slot-image", "--config", host.config(), "--output", str(host.output), "--log", log_file) == 1
     said = capsys.readouterr().err
-    assert f"runnerd: no slot image: --log, {log_file}, and --output, {host.output}, are the same file" in said
+    resolved = SlotImage.resolve(log_file, "the log")
+    assert f"runnerd: no slot image: --log, {resolved}, and --output, {host.output}, are the same file" in said
     assert not host.ran
     assert sorted(path.name for path in host.output.parent.iterdir()) == before
     assert (host.output.read_bytes() if host.output.exists() else None) == earlier
@@ -1976,6 +2176,66 @@ def test_a_log_that_is_the_file_the_output_links_to_is_refused(
     assert command("slot-image", "--config", host.config(), "--output", str(host.output), "--log", str(older)) == 1
     assert "are the same file" in capsys.readouterr().err
     assert older.read_bytes() == b"an older image\n" and not host.ran
+
+
+@pytest.mark.parametrize("earlier", [None, b"an earlier image\n"])
+@pytest.mark.parametrize("launch", ["fails", "works"])
+def test_the_log_is_written_to_the_path_that_was_compared(
+    host: ImageHost, command: Callable[..., int], tmp_path: pathlib.Path, launch: str, earlier: Optional[bytes]
+) -> None:
+    """
+    --output d/out with --log d/link/../out, where d/link leads to d/real/sub. The file system reads that log as
+    d/real/out, which isn't the image. Tidied as text, as logging's own handler tidies the name it is given, it would
+    be d/out, which is. The log's path is resolved once, by the file system, and the handler gets the result: runnerd's
+    log is written to d/real/out, by a real handler here, whatever the run comes to. d/out holds the image, or what it
+    held before, or isn't there, and never a line of the log.
+    """
+    (tmp_path / "d" / "real" / "sub").mkdir(parents=True)
+    (tmp_path / "d" / "link").symlink_to(os.path.join("real", "sub"))
+    host.output = tmp_path / "d" / "out"
+    if earlier is not None:
+        host.output.write_bytes(earlier)
+    if launch == "fails":
+        host.breaks = {"launch"}
+    log_file = os.path.join(str(tmp_path), "d", "link", "..", "out")
+    code = command("slot-image", "--config", host.config(), "--output", str(host.output), "--log", log_file)
+    assert code == (1 if launch == "fails" else 0)
+    written = (tmp_path / "d" / "real" / "out").read_text(encoding="utf-8")
+    assert f"INFO [{N}] building the image's slot" in written
+    assert ("ERROR no slot image: " in written) is (launch == "fails")
+    if launch == "works":
+        assert host.output.read_bytes() == IMAGE
+    else:
+        assert (host.output.read_bytes() if host.output.exists() else None) == earlier
+    assert sorted(entry.name for entry in (tmp_path / "d").iterdir()) == (
+        ["link", "out", "real"] if host.output.exists() else ["link", "real"]
+    )
+
+
+@pytest.mark.parametrize("there", [False, True])
+@pytest.mark.parametrize(
+    "how", ["the same path", "through .", "through ..", "through a linked directory", "a symbolic link"]
+)
+def test_an_output_that_is_the_lock_s_file_is_refused_before_the_lock_is_opened(
+    host: ImageHost, log: pytest.LogCaptureFixture, how: str, there: bool
+) -> None:
+    """
+    --output naming the lock's file, by its path, another spelling of it or a link: a run makes that file when it
+    takes the lock, so a run that then failed would leave an empty file under the output's name, and one that
+    succeeded would put the image where the next run looks for its lock. Refused before the lock's file is opened,
+    whether the file is there yet or not: nothing is created, and nothing runs.
+    """
+    if there:
+        host.lock.write_bytes(b"")
+    host.output = pathlib.Path(Aliases.named(host.lock, how))
+    before = sorted(entry.name for entry in host.lock.parent.iterdir())
+    host.breaks = {"launch"}
+    assert host.make() == 1
+    assert f"no slot image: slot-image's lock, {host.lock}, and --output, " in log.text
+    assert "are the same file: the image needs a file of its own" in log.text
+    assert not host.ran
+    assert sorted(entry.name for entry in host.lock.parent.iterdir()) == before
+    assert host.lock.exists() is there
 
 
 def test_an_output_that_is_the_config_is_refused(

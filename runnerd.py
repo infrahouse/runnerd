@@ -36,6 +36,7 @@ import re
 import select
 import signal
 import socket
+import stat
 import subprocess
 import sys
 import threading
@@ -3146,6 +3147,8 @@ class StagedImage:
     earlier run left, or that a link stands in for, is ever written to, published or removed:
 
     - created with O_EXCL, it is no file that was there, and no link to the output or to anything else;
+    - the converter writes to the file this run has open, by its descriptor (target), not to the path: should the
+      path name another file by then, a link to the earlier image say, nothing is written through it;
     - sync() and publish() go on only while the path still names the file this run created, and the image has the
       output's name only after its bytes are on the disk;
     - leaving the with block removes the file unless it was published, and only if it is still this run's.
@@ -3200,6 +3203,27 @@ class StagedImage:
         finally:
             os.close(self._descriptor)
             self._descriptor = None
+
+    # --- Public properties ---
+
+    @property
+    def descriptor(self) -> int:
+        """
+        :return: the file, as this run has it open: for the converter's process to inherit.
+        :raises SlotImageError: outside the with block: there is no file then.
+        """
+        if self._descriptor is None:
+            raise SlotImageError(f"{self.path} isn't open: the image is exported inside the with block")
+        return self._descriptor
+
+    @property
+    def target(self) -> str:
+        """
+        :return: what the converter is told to write: the open file itself, as a process that has inherited its
+            descriptor names it on Linux, /proc/self/fd/<descriptor>. Whatever the path names by then, that is the
+            file this run created.
+        """
+        return f"/proc/self/fd/{self.descriptor}"
 
     # --- Public methods ---
 
@@ -3303,6 +3327,29 @@ class SlotImage:
     # --- Public methods ---
 
     @staticmethod
+    def check_apart(image: str, what: str, path: Optional[str]) -> None:
+        """
+        The image needs a file of its own: no name of the log, which runnerd appends to before the image is made and
+        after; of the lock's file, which a run creates; or of the config and its cloud-init file, which the image
+        would replace. For the log and the lock, checked before their file is opened.
+
+        :param image: the image's file, by its full path (see resolve()).
+        :param what: what the other file is, for the error: --log, say.
+        :param path: the other file, as it will be opened, or None when there is none.
+        :raises SlotImageError: when both are one path once the file system has resolved them, there or not, or one
+            file under two names (a link).
+        """
+        if path is None:
+            return
+        same = os.path.realpath(path) in (image, os.path.realpath(image))
+        if not same and os.path.exists(path) and os.path.exists(image):
+            same = os.path.samefile(path, image)
+        if same:
+            raise SlotImageError(
+                f"{what}, {path}, and --output, {image}, are the same file: the image needs a file of its own"
+            )
+
+    @staticmethod
     def check_host() -> None:
         """
         The image is made on Linux, as root: the bounds of the slot's build and the second launch after a hang are
@@ -3316,28 +3363,27 @@ class SlotImage:
             raise SlotImageError("slot-image runs on Linux only, as root: run it as root")
 
     @classmethod
-    def check_apart(cls, output: str, what: str, path: Optional[str]) -> None:
+    def files(cls, output: str, log: Optional[str], config: str) -> Tuple[str, Optional[str]]:
         """
-        The image needs a file of its own: no name of the log, which runnerd appends to before the image is made and
-        after, and no name of the config or of its cloud-init file, which the image would replace. For the log, checked
-        before its file is opened.
+        What slot-image's command line is held to before any file is opened, its log's among them: the host is Linux,
+        and the user root, so that nothing is written elsewhere; and the image has a file of its own, which is no name
+        of the log or of the config. The output and the log are resolved here, once: the paths that are compared are
+        the ones that are then opened.
 
         :param output: the image's file, as --output names it.
-        :param what: what the other file is, for the error: --log, say.
-        :param path: the other file, or None when there is none.
-        :raises SlotImageError: when both are one path once the file system has resolved them, or one file under two
-            names (a link); or when the output itself names no file (see resolve()).
+        :param log: the log's file, as --log names it, or None.
+        :param config: the config's file, as --config names it.
+        :return: the output and the log, by their full paths (see resolve()); the log None when there is none.
+        :raises SlotImageError: when the host or the user is another, a path names no file or has no directory, or
+            the output is the log's file or the config's.
         """
-        if path is None:
-            return
-        image = cls.resolve(output)
-        same = os.path.realpath(path) in (image, os.path.realpath(image))
-        if not same and os.path.exists(path) and os.path.exists(image):
-            same = os.path.samefile(path, image)
-        if same:
-            raise SlotImageError(
-                f"{what}, {path}, and --output, {output}, are the same file: the image needs a file of its own"
-            )
+        cls.check_host()
+        output = cls.resolve(output)
+        if log is not None:
+            log = cls.resolve(log, "the log")
+        cls.check_apart(output, "--log", log)
+        cls.check_apart(output, "--config", config)
+        return output, log
 
     def image_id(self) -> str:
         """
@@ -3385,19 +3431,22 @@ class SlotImage:
         """
         Makes the image, and gives it the output's name once it is whole and its slot is deleted (see the class).
         Before the slot's build, it checks what would fail the run only after it: the host, the output's name and
-        directory, qemu-img and the cloud-init file. Then it takes the host's lock, and creates the file it exports to.
+        directory, qemu-img and the cloud-init file; and that the output is no name of the cloud-init file or of the
+        lock's. Then it takes the host's lock, and creates the file it exports to.
 
         :param output: the image's file. Multipass reads an image only where its snap may: under
             /var/snap/multipass/common, say.
         :raises SlotImageError: when this isn't Linux, or root; when the output names no file, or is the cloud-init
-            file; when qemu-img, the output's directory or the cloud-init file is missing; when another run holds the
-            lock; when the slot isn't built; or when the clean-up, the export or the image's naming fails.
+            file or the lock's; when qemu-img, the output's directory or the cloud-init file is missing; when another
+            run holds the lock; when the slot isn't built; or when the clean-up, the export or the image's naming
+            fails.
         :raises MultipassError: when a multipass command of the later steps fails or runs out of its time.
         """
         self.check_host()
         started = time.monotonic()
-        self.check_apart(output, "the config's cloud_init", self.config.cloud_init)
         output = self.resolve(output)
+        self.check_apart(output, "the config's cloud_init", self.config.cloud_init)
+        self.check_apart(output, "slot-image's lock", SLOT_IMAGE_LOCK)
         self._check_export(output)
         image_id = self.image_id()
         with SlotImageLock(SLOT_IMAGE_LOCK), StagedImage(output) as staged:
@@ -3432,19 +3481,26 @@ class SlotImage:
         )
 
     @staticmethod
-    def resolve(output: str) -> str:
+    def resolve(path: str, what: str = "the output") -> str:
         """
-        The output's full path, as the file system reads it: its directory with every link in it followed, in the
-        order the path names them, and its last part as it is given. A path isn't tidied as text first: where d/link
-        is a link, d/link/../out is in the directory above the link's target, not in d.
+        The full path of a file that slot-image writes, the image or its log, as the file system reads it: its
+        directory with every link in it followed, in the order the path names them, and its last part as it is given.
+        A path isn't tidied as text: where d/link is a link, d/link/../out is in the directory above the link's
+        target, not in d; and where d/missing isn't there, d/missing/../out is no file at all, not d/out. A path is
+        resolved once, and what is compared, opened and renamed is the result.
 
-        :param output: the image's file, as it was named.
+        :param path: the file, as it was named.
+        :param what: what the file is, for the error.
         :return: its directory's real path, and its name.
-        :raises SlotImageError: when the path's last part names no file: it ends in a slash, or is . or ..
+        :raises SlotImageError: when the path's last part names no file (it ends in a slash, or is . or ..), or its
+            directory isn't one that is there: a part of it is missing, or is a file.
         """
-        directory, name = os.path.split(output)
+        directory, name = os.path.split(path)
         if name in ("", os.curdir, os.pardir):
-            raise SlotImageError(f"the output, {output}, names no file: its last part is a directory's")
+            raise SlotImageError(f"{what}, {path}, names no file: its last part is a directory's")
+        # Before the links are followed: realpath() passes over a part that isn't there, and what follows it.
+        if not os.path.isdir(directory or os.curdir):
+            raise SlotImageError(f"{what}'s directory, {directory}, isn't there")
         return os.path.join(os.path.realpath(directory or os.curdir), name)
 
     # --- Private methods ---
@@ -3474,20 +3530,31 @@ class SlotImage:
     @staticmethod
     def _check_export(output: str) -> None:
         """
-        What the export needs, checked before the slot is built: qemu-img, and a directory for the output.
+        What the export needs, checked before the slot is built: qemu-img, and an output whose name is free, or a
+        file's, or a link's: the image takes the name's place.
 
         :param output: the image's file, by its full path (see resolve()).
-        :raises SlotImageError: when qemu-img isn't installed, or the output can't be written where it is to go.
+        :raises SlotImageError: when qemu-img isn't installed, or the output is a directory, or something else that
+            is no file: a device, a pipe or a socket.
         """
         if not (os.path.isfile(QEMU_IMG) and os.access(QEMU_IMG, os.X_OK)):
             raise SlotImageError(
                 f"there is no {QEMU_IMG}, which exports the slot's disk: install the package qemu-utils "
                 "(apt-get install qemu-utils)"
             )
-        if not os.path.isdir(os.path.dirname(output)):
-            raise SlotImageError(f"the output's directory, {os.path.dirname(output)}, isn't there")
         if os.path.isdir(output):
             raise SlotImageError(f"the output, {output}, is a directory: name the image's file")
+        try:
+            mode = os.lstat(output).st_mode
+        except FileNotFoundError:
+            return
+        except OSError as error:
+            raise SlotImageError(f"could not look at the output, {output}: {error}") from error
+        if not (stat.S_ISREG(mode) or stat.S_ISLNK(mode)):
+            raise SlotImageError(
+                f"the output, {output}, is there and is no file: the image would take the place of a device, a pipe or "
+                "a socket"
+            )
 
     def _clean(self) -> None:
         """
@@ -3572,7 +3639,8 @@ class SlotImage:
     def _export(self, staged: StagedImage) -> int:
         """
         Exports the stopped slot's disk with qemu-img, by its full path, into the file this run created for it, and has
-        the file's bytes on the disk before it returns.
+        the file's bytes on the disk before it returns. qemu-img inherits the open file, and is told to write that
+        (StagedImage.target), not the file's path.
 
         :param staged: the file to write, beside the output.
         :return: the exported image's size, in bytes.
@@ -3581,12 +3649,17 @@ class SlotImage:
         """
         started = time.monotonic()
         disk = self._disk()
-        argv = [QEMU_IMG, *SLOT_IMAGE_CONVERT, disk, staged.path]
-        LOG.info("[%s] exporting its disk, %s", self.name, disk)
+        argv = [QEMU_IMG, *SLOT_IMAGE_CONVERT, disk, staged.target]
+        LOG.info("[%s] exporting its disk, %s, to %s", self.name, disk, staged.path)
         LOG.debug("%s", " ".join(argv))
         try:
             result = subprocess.run(
-                argv, stdin=subprocess.DEVNULL, capture_output=True, timeout=SLOT_IMAGE_EXPORT_SECONDS, check=False
+                argv,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                timeout=SLOT_IMAGE_EXPORT_SECONDS,
+                check=False,
+                pass_fds=(staged.descriptor,),
             )
         except subprocess.TimeoutExpired as error:
             raise SlotImageError(f"the export of {disk} took over {SLOT_IMAGE_EXPORT_SECONDS} s") from error
@@ -3972,12 +4045,9 @@ def main() -> int:
     if args.command == "slot-image":
         if not args.output:
             parser.error("slot-image needs --output: the file the image is written to")
-        # Before any file is opened, the log's too: elsewhere than on Linux as root nothing is written, and the image
-        # is never a name of the log, or of the config. So what is refused here is said on standard error.
+        # Before any file is opened, the log's too: so what is refused here is said on standard error.
         try:
-            SlotImage.check_host()
-            SlotImage.check_apart(args.output, "--log", args.log)
-            SlotImage.check_apart(args.output, "--config", args.config)
+            args.output, args.log = SlotImage.files(args.output, args.log, args.config)
         except SlotImageError as error:
             parser.exit(1, f"runnerd: no slot image: {error}\n")
 
