@@ -1,0 +1,27 @@
+#cloud-config
+# A runner slot made from the slot image (see the README, The slot image): the image already has all that base.yaml
+# sets up, and what the pool's config added to it, so this file installs nothing.
+#
+# It exists for what it leaves out. A slot's config names it in cloud_init, beside an image that is the slot image's
+# file. Without it, Multipass's own cloud-init data has every slot install a package at its first boot, which fetches
+# apt's lists in each slot, for a package the image has. cloud_final_modules below is the last stage of cloud-init
+# without the module that installs packages (package_update_upgrade_install): what is left runs the scripts of a boot
+# and of an instance, and reports the slot's keys.
+#
+# What cloud-init does in every new instance stays, and is what makes each slot its own: a machine ID, SSH host keys,
+# the host's key for the default user, the slot's name, and a root file system grown to the config's disk.
+
+# UTC, as in base.yaml: Multipass gives an instance the host's time zone.
+timezone: Etc/UTC
+
+cloud_final_modules:
+  - write_files_deferred
+  - scripts_vendor
+  - scripts_per_once
+  - scripts_per_boot
+  - scripts_per_instance
+  - scripts_user
+  - ssh_authkey_fingerprints
+  - keys_to_console
+  - install_hotplug
+  - final_message

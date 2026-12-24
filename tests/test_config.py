@@ -131,6 +131,42 @@ def test_base_yaml_sets_utc() -> None:
     assert "timezone: Etc/UTC" in lines
 
 
+def test_slot_yaml_installs_nothing() -> None:
+    """
+    slot.yaml, the cloud-init file of slots made from the slot image, is the one that worked on EC2: UTC, and the last
+    stage of cloud-init without the module that installs packages. It sets up nothing itself: no packages, no files, no
+    commands, no users.
+    """
+    lines = (REPOSITORY / "slot.yaml").read_text(encoding="utf-8").splitlines()
+    assert lines[0] == "#cloud-config"
+    settings = [line for line in lines if line.strip() and not line.lstrip().startswith("#")]
+    assert settings == [
+        "timezone: Etc/UTC",
+        "cloud_final_modules:",
+        "  - write_files_deferred",
+        "  - scripts_vendor",
+        "  - scripts_per_once",
+        "  - scripts_per_boot",
+        "  - scripts_per_instance",
+        "  - scripts_user",
+        "  - ssh_authkey_fingerprints",
+        "  - keys_to_console",
+        "  - install_hotplug",
+        "  - final_message",
+    ]
+
+
+def test_slot_yaml_says_why_it_exists() -> None:
+    """slot.yaml's comments say what it is for: Multipass's own data would have every slot install a package."""
+    comments = " ".join(
+        line.lstrip("# ")
+        for line in (REPOSITORY / "slot.yaml").read_text(encoding="utf-8").splitlines()
+        if line.startswith("#")
+    )
+    assert "Multipass's own cloud-init data has every slot install a package at its first boot" in comments
+    assert "the image already has all that base.yaml sets up" in comments
+
+
 @pytest.mark.parametrize(
     "settings, message",
     [
