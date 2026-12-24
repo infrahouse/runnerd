@@ -1302,3 +1302,41 @@ def test_the_bounds_in_the_docstring_add_up() -> None:
     docstring = " ".join(SlotImage.__doc__.split())
     for bound in ("1350 s", "1950 s", "300 s", "30 s", "120 s each", "600 s", "1590 s", "3540 s"):
         assert bound in docstring
+    # The README's steps: the leftover, the build, the boot and the clean-up, the stop, the export, the delete.
+    readme = " ".join((REPOSITORY / "README.md").read_text(encoding="utf-8").split())
+    steps = {
+        "that an earlier run left: 150 s at most": before,
+        "1800 s at most; 187 s on EC2": launch + after_hang + again + finish,
+        "and cleans it (below): 630 s at most": SLOT_IMAGE_START_SECONDS
+        + CONTENTS_TRANSFER_SECONDS
+        + SLOT_IMAGE_CLEAN_SECONDS,
+        "240 s at most; 17 s on EC2": 2 * SLOT_IMAGE_STOP_SECONDS,
+        "`<output>.partial`: 600 s at most": SLOT_IMAGE_EXPORT_SECONDS,
+        "It deletes the slot, 120 s at most": PURGE_SECONDS,
+    }
+    for said, seconds in steps.items():
+        assert said in readme and f"{seconds} s" in said
+    assert sum(steps.values()) == 3540
+    assert f"If the slot doesn't stop in {SLOT_IMAGE_STOP_SECONDS} s, it is forced off" in readme
+    assert "a run ends within 3540 s (59 minutes)" in readme
+
+
+def test_the_readme_has_the_slot_image() -> None:
+    """
+    The README says what a host needs for the image, and where: qemu-utils in the Linux setup, slot.yaml among the
+    files and where it goes on a host, the two commands, the slot's name, and the clean-up's last line.
+    """
+    readme = (REPOSITORY / "README.md").read_text(encoding="utf-8")
+    setup = readme.split("## Setup: Linux", 1)[1].split("### What goes where on a Linux host", 1)[0]
+    assert "/usr/bin/apt-get install -y qemu-utils" in setup
+    where = readme.split("### What goes where on a Linux host", 1)[1].split("## The slot image", 1)[0]
+    assert "`slot.yaml`" in where and "`qemu-utils`" in where
+    assert "| `slot.yaml` |" in readme.split("## Files", 1)[1]
+    image = " ".join(readme.split("## The slot image", 1)[1].split("## Operating", 1)[0].split())
+    assert "`runnerd.py slot-image --config <file> --output <file>`" in image
+    assert "`runnerd.py slot-image-id --config <file>`" in image
+    assert f"names the slot `{SLOT_IMAGE_NAME}`" in image
+    assert f"the last line it printed is `{SLOT_CLEANED}`" in image
+    assert f"`{runnerd.QEMU_IMG}`" in image
+    assert '"cloud_init": "/root/runnerd/slot.yaml"' in image
+    assert "No GitHub token" in image and "No key" in image

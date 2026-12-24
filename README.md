@@ -13,6 +13,9 @@ runnerd runs on macOS (Multipass on QEMU), on Windows 11 Pro (Multipass on Hyper
 QEMU with KVM: an EC2 instance with nested virtualization, say). It is one Python file with no dependencies outside
 the standard library.
 
+A pool of Linux hosts needn't build every slot from `base.yaml`: one host makes an image of a built slot, and the
+others make their slots from that file (see The slot image).
+
 ## Security
 
 runnerd registers its runners for the whole organization, in the runner group `runner_group_id` names (1, the
@@ -130,7 +133,7 @@ other keys have defaults.
 | `runner_prefix` | Names the runners: `<runner_prefix>-<n>-<8 hex>`, `<n>` the slot's number; `host` if left out. |
 | `multipass` | Full path of the `multipass` CLI. |
 | `slots`, `cpus`, `memory`, `disk` | How many slots, and each one's size: 4 CPUs, `16G` and `60G` if left out. |
-| `image` | The Multipass image; `noble` if left out. |
+| `image` | The Multipass image; `noble` if left out. A slot image's file, as a `file://` URL (see The slot image). |
 | `cloud_init` | The slots' cloud-init file, relative to the config file, or a full path; `base.yaml` if left out. |
 | `labels` | The runners' labels. |
 | `runner_group_id` | The runner group; 1 (Default) if left out. |
@@ -574,6 +577,13 @@ root too.
    advisory that Setup: Windows names. If `multipass version` fails right after the install, multipassd is still
    starting: run it again.
 
+   A host that makes the slot image (see The slot image) needs `qemu-utils` too: its `/usr/bin/qemu-img` exports the
+   image. A host that only makes its slots from an image doesn't.
+
+   ```bash
+   /usr/bin/apt-get install -y qemu-utils
+   ```
+
 3. Clone this repository to `/root/runnerd` (a clone, so that it can be upgraded: see Upgrading). Under root's home,
    because the Multipass snap reads a file such as `base.yaml` only from its user's home:
 
@@ -705,7 +715,7 @@ config and the token: `build` needs a config, but never reads the token or runs 
 
 | In the repository | On the host | Mode |
 | --- | --- | --- |
-| the clone, with `runnerd.py` and `base.yaml` | `/root/runnerd/` | |
+| the clone, with `runnerd.py`, `base.yaml` and `slot.yaml` | `/root/runnerd/` | |
 | `linux/slots.nft` | `/etc/runnerd/slots.nft` | 0644 |
 | `linux/slots-bridge-name.nft` | `/etc/runnerd/slots-bridge-name.nft` | 0644 |
 | `linux/slots-bridge-ports.nft` | `/etc/runnerd/slots-bridge-ports.nft` | 0644 |
@@ -718,10 +728,16 @@ config and the token: `build` needs a config, but never reads the token or runs 
 | | `/etc/apt/keyrings/infrahouse-release.gpg`, the release repository's key, checked by its fingerprint | 0644 |
 | | `/etc/apt/sources.list.d/infrahouse-release.sources`, which names that key in `Signed-By` | 0644 |
 | | `/etc/runnerd/github-token`, while the config has `token_file` | 0600 |
+| | `/usr/bin/qemu-img`, of the package `qemu-utils`, on a host that makes the slot image | |
+| | the slot image, on a host that makes it or makes its slots from it: a file the Multipass snap can read | |
 | | runnerd's log: the journal, unit `runnerd.service`, identifier `runnerd` | |
 
 - The clone is under root's home because the Multipass snap reads a file such as `base.yaml` only from its user's
-  home. The config isn't beside `base.yaml`, so its `cloud_init` is the full path, `/root/runnerd/base.yaml`.
+  home. The config isn't beside `base.yaml`, so its `cloud_init` is the full path, `/root/runnerd/base.yaml`; for
+  slots made from the slot image, `/root/runnerd/slot.yaml`.
+- The slot image has no path of runnerd's own: `slot-image` writes it where `--output` says, and a config names it in
+  `image`. The snap must be able to read it there: the test on EC2 kept it in
+  `/var/snap/multipass/common/slot-cache/` (see The slot image).
 - Both units have to be enabled, not only installed. `systemctl enable runnerd-slot-rules.service` links the unit into
   `multi-user.target.wants` and into `snap.multipass.multipassd.service.requires`: the second link is what keeps
   multipassd from starting when the rules don't load.
@@ -739,6 +755,133 @@ config and the token: `build` needs a config, but never reads the token or runs 
   serves its slots as they were built, whatever contents its own config names. With `reset: "relaunch"`, every launch
   installs the contents of the config `run` read.
 - `ih-github` is the host's, to get the token; a slot never has the token, or anything that gets one.
+
+## The slot image
+
+A Linux host can make its slots from one image file, in place of building each of them from `base.yaml`. Built from
+`base.yaml`, a host's slots take about 5 minutes, and every host of a pool downloads the same packages. Made from an
+image of one built slot, three slots took 76 s. So one host of a pool makes the image, and the others make their
+slots from the same file.
+
+runnerd makes the image, names it, and makes slots from it. It doesn't share the file: where the hosts of a pool keep
+it, and which of them makes it, is up to what sets the hosts up.
+
+- `runnerd.py slot-image --config <file> --output <file>` makes the image: it builds one slot, cleans it, and exports
+  its disk to the output. On Linux only, as root.
+- `runnerd.py slot-image-id --config <file>` prints the ID of the image that config asks for: a SHA-256 of what goes
+  into the image. Hosts that share an image name it by this ID.
+
+The numbers here are from EC2, on 2026-12-24: an m7i-flex.xlarge, Multipass 1.17.2, `ec2.json`'s 16 packages, and the
+recipe run as a script, before `slot-image` had it.
+
+### Making the image
+
+The config that makes the image is one `build` would take: `image` and `cloud_init` (Ubuntu's `noble` and
+`base.yaml`), `cpus`, `memory`, `disk`, and the contents (`apt_repositories`, `packages` and `prepull_images`).
+`slot-image` builds one slot from it, whatever `slots` says, and names the slot `runnerd-slot-image`, whatever `host`
+says: no pool has a slot of that name, since a pool's slots end in a number. The config doesn't load without `org`,
+`labels` and one of `token_file` and `token_command`, but `slot-image` uses none of them, and never reads the token.
+
+- `disk` is the smallest disk a slot made from the image can have. On EC2 the image was made with `15G`, of which
+  the slot used 4.3 GB, and slots of 30 GB and 80 GB were made from it.
+- `cpus` and `memory` are for the one slot, which is built alone: it can have all of the host's vCPUs. They aren't
+  part of the image.
+
+The host needs Multipass, as for `build`, and `qemu-utils` (Setup: Linux, step 2). The output goes where the Multipass
+snap can read it, since slots are launched from it: under `/var/snap/multipass/common/`. Its directory must exist:
+
+```bash
+/usr/bin/install -d -m 0755 /var/snap/multipass/common/slot-cache
+/usr/bin/python3 /root/runnerd/runnerd.py slot-image --config <the config that makes the image> \
+    --output /var/snap/multipass/common/slot-cache/slot.qcow2
+```
+
+What it does, in this order. Every wait is bounded, and a run ends within 3540 s (59 minutes), whatever hangs. On
+EC2 the recipe took about 4 minutes.
+
+1. It deletes a `runnerd-slot-image` that an earlier run left: 150 s at most. No other instance is touched.
+2. It builds the slot as `build` does on Linux (see Operating): a hung launch is looked into and tried once more, and
+   the contents are checked. Then it stops the slot. It takes no snapshot. 1800 s at most; 187 s on EC2.
+3. It boots the slot once more, which also shows that the slot boots, and cleans it (below): 630 s at most.
+4. It stops the slot. If the slot doesn't stop in 120 s, it is forced off, which is safe after the clean-up's sync,
+   and the log says so. Nothing boots it again. 240 s at most; 17 s on EC2, with the boot and the clean-up.
+5. It exports the slot's disk with `/usr/bin/qemu-img`, as a zstd-compressed qcow2, to `<output>.partial`: 600 s at
+   most. On EC2 a disk that used 4.3 GB made a file of 1.68 GB in 29 s.
+6. It deletes the slot, 120 s at most, and then renames the file to the output.
+
+The exit code is 0 only when the image is there. A step that fails ends the run with exit code 1:
+
+- No file has the output's name, unless an earlier run left one, which is untouched: the output gets its name only
+  once the image is whole and the slot is deleted. `<output>.partial` is removed.
+- The slot is left as it is, to be looked into, as `build` leaves one: `multipass list` says whether it is there,
+  and `multipass exec runnerd-slot-image -- <command>` boots it and runs a command in it. The next `slot-image` deletes
+  it first. A slot whose launch hung twice is the exception: `build`'s way is to look into it, log what it found, and
+  delete it.
+- The log says which step failed and why, and for a run that succeeds, how long each step took and the image's size.
+
+Before it builds anything, `slot-image` refuses a host that isn't Linux or a user that isn't root, a host without
+`/usr/bin/qemu-img` (it names the package), an output whose directory isn't there, and a cloud-init file it can't read.
+
+The clean-up is a script that runs in the slot, as root (`SLOT_CLEAN_SCRIPT` in `runnerd.py`). It waits for the boot's
+own cloud-init, then removes what must differ between slots or must not be shared, syncs the disk and trims it. It
+reaches the slot on `multipass transfer`'s standard input, as runnerd's other scripts do. runnerd takes the slot for
+cleaned only if the script exited 0 and the last line it printed is `runnerd-slot-clean: cleaned`: a script that never
+ran exits 0 too, and an uncleaned image is never exported.
+
+### What the image holds
+
+- All that `base.yaml` sets up: Ubuntu's updates as of the build, Docker, and the runner, unconfigured.
+- Whatever the config's contents put in it: the packages, the apt repositories with their keyrings, and the pre-pulled
+  images. An image is as private as its contents: one that pre-pulls a private image holds that image.
+- No GitHub token: `slot-image` never reads the token, and no slot ever has it.
+- No key and no identity of the slot it was made from. The clean-up removes the SSH host keys, the keys that may log
+  in (root's and the default user's `authorized_keys`), the machine ID, the random seed, Docker's engine ID,
+  cloud-init's state with its network and SSH settings, and the logs. It also removes the packages apt had downloaded.
+  Each slot made from the image gets its own at its first boot.
+- Nothing that names the host or its pool: the slot's name is fixed, and the config's `host`, `org`, `labels` and
+  token settings never reach a slot when it is built.
+
+### Slots from the image
+
+A host makes its slots from the image with `build`, as it makes them from `base.yaml`. Its config differs in this:
+
+```json
+"image": "file:///var/snap/multipass/common/slot-cache/slot.qcow2",
+"cloud_init": "/root/runnerd/slot.yaml",
+"disk": "30G"
+```
+
+- `image` is the image's file, as a `file://` URL.
+- `cloud_init` is `slot.yaml`, which installs nothing. Without it, Multipass's own cloud-init data has every slot
+  install a package at its first boot, and the image already has all that `base.yaml` sets up.
+- No `apt_repositories`, `packages` or `prepull_images`: the image has them. Named here, `build` would install them
+  in every slot again.
+- `disk` is no smaller than the `disk` the image was made with. `cpus`, `memory`, `slots`, `host`, `labels` and the
+  token's settings are the host's own.
+
+Everything else is as for any slots: the clean snapshot, `run`, the firewall rules, and `runner_prefix` for hosts
+whose slots share their names.
+
+### The image's ID
+
+`slot-image-id` prints one line, 64 hex digits, and nothing else on its standard output: its log, with `--debug` too,
+goes to its standard error, or to `--log`'s file. It reads the config and the cloud-init file, and needs no Multipass,
+no root and no network. Two hosts that print the same ID ask for the same image.
+
+The ID changes with everything that decides what is in the image:
+
+- the cloud-init file's bytes, and so `base.yaml`'s runner version;
+- `image` and `disk`;
+- the contents: `apt_repositories`, `packages` and `prepull_images`;
+- the script that installs the contents, the clean-up, and how the disk is exported: an upgrade of runnerd that
+  changes one of them asks for a new image;
+- the machine's architecture.
+
+It doesn't change with `host`, `runner_prefix`, `slots`, `cpus`, `memory`, `labels`, `org` or the token's settings, nor
+with the order of the config's keys or its white space. Values count as they are written: `15G` and `15GB` are two
+IDs, and so are the same packages in another order. The ID covers what is asked for, not the versions the packages had
+on the day of the build: an image gets newer packages when it is made again. `--debug` logs the document that the ID
+is the SHA-256 of, which shows where two hosts differ.
 
 ## Operating
 
@@ -1071,6 +1214,8 @@ config is `/etc/runnerd/runnerd.json`, outside the clone, so the pull never touc
 | `base.yaml` | Rebuild the slots (below). |
 | `ec2.json` | Compare it with `/etc/runnerd/runnerd.json`, and take over what you need. |
 | `apt_repositories`, `packages` or `prepull_images` in `/etc/runnerd/runnerd.json` | Rebuild the slots (below). |
+| `slot.yaml`, on a host whose slots are made from the slot image | Rebuild the slots (below). |
+| What goes into the slot image: `slot-image-id` prints another ID after the pull | Make the image again (below). |
 
 A host whose config doesn't name `postgres:18` in `prepull_images` loses it at its next `build --force`, or, with
 `reset: "relaunch"`, at the next launch once runnerd starts again: `base.yaml` used to pre-pull it, and doesn't any
@@ -1092,6 +1237,15 @@ To rebuild the slots:
 
 ```bash
 /usr/bin/python3 /root/runnerd/runnerd.py build --force --config /etc/runnerd/runnerd.json
+```
+
+On a host whose slots are made from the slot image (see The slot image), print the image's ID with the config that
+makes the image, before the pull and after it. A change to `base.yaml`, to the script that installs the contents or
+to the way the image is made gives another ID, and the image the host has is no longer the one its runnerd asks for.
+Make the image again with `slot-image`, then rebuild the slots from it, as above:
+
+```bash
+/usr/bin/python3 /root/runnerd/runnerd.py slot-image-id --config <the config that makes the image>
 ```
 
 Start runnerd, and check that every slot registers a runner and reports `Listening for Jobs`:
@@ -1119,7 +1273,9 @@ The ones in `tests/test_runner_script.py` run the slots' runner script, so they 
 and `pgrep`): on Windows they're skipped, and so are the ones in `tests/test_linux_host.py` that run the Linux host's
 loader and names check, with an nft, a bridge and a multipass that touch nothing, and those in
 `tests/test_slot_contents_script.py`, which run the slots' contents script with stand-ins for `curl`, `gpg`,
-`apt-get` and `docker`. One test asks a real `nft` to check
+`apt-get` and `docker`, and those in `tests/test_slot_clean_script.py`, which run the slot image's clean-up with
+stand-ins for `cloud-init`, `timeout`, `sync` and `fstrim`, on a directory of their own. The tests of `slot-image`
+stand in for `qemu-img` and for Multipass's directory of a slot's files too. One test asks a real `nft` to check
 the rules files (`nft -c -f`, which loads nothing either): it runs only on Linux, as root, where `nft` is installed.
 `make` alone lists the targets.
 
@@ -1127,8 +1283,9 @@ the rules files (`nft -c -f`, which loads nothing either): it runs only on Linux
 
 | File | What |
 | --- | --- |
-| `runnerd.py` | The host side: build, run, status, destroy; the slots' scripts. Python 3.9+, standard library only. |
+| `runnerd.py` | The host side, with its commands and the slots' scripts. Python 3.9+, standard library only. |
 | `base.yaml` | cloud-init for a slot: what every pool's slots have. |
+| `slot.yaml` | cloud-init for a slot made from the slot image: it installs nothing. |
 | `mac.json`, `windows.json`, `ec2.json` | Example host settings, each pool's slot contents among them. |
 | `com.infrahouse.runnerd.plist` | The Mac's LaunchAgent (a template). |
 | `runnerd-task.xml` | The Windows scheduled task (a template). |
