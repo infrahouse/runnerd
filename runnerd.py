@@ -515,6 +515,34 @@ def main() -> int:
 if __name__ == "__main__":
     sys.exit(main())
 '''
+# Where runnerd puts the clean-up's script in the slot that the slot image is made from (see SlotImage).
+SLOT_CLEAN_SCRIPT_PATH = "/tmp/runnerd-slot-clean.sh"
+# What the clean-up prints last, once every step of it has succeeded: SlotImage exports nothing without it.
+SLOT_CLEANED = "runnerd-slot-clean: cleaned"
+# The clean-up of the slot that the slot image is made from, run as root in the slot's second boot, last thing before
+# the slot stops and its disk is exported (SlotImage._clean). It takes out what must differ between the slots made from
+# the image, or must not be shared: the SSH host keys, the keys that may log in, the machine ID, the random seed,
+# Docker's engine ID, cloud-init's state (so that each new slot is a new instance to it, with keys, a name and a
+# network of its own), and the logs. It is the recipe that ran on EC2 on 2026-12-24 (SEC-91). Any step that fails ends
+# it (set -e) before its last line, which is how runnerd knows that it ran to its end: a script that never reached the
+# slot exits 0 as well.
+SLOT_CLEAN_SCRIPT = """#!/bin/bash
+# runnerd's clean-up of the slot that the slot image is made from (see SLOT_CLEAN_SCRIPT in runnerd.py).
+set -euo pipefail
+# Its boot's own cloud-init first: it would write its files again after the clean-up.
+timeout 240 cloud-init status --wait > /dev/null 2>&1 || true
+# Not apt-get clean, which fails while Ubuntu's own daily update holds apt's lock.
+rm -f /var/cache/apt/archives/*.deb
+rm -f /etc/ssh/ssh_host_* /root/.ssh/authorized_keys /home/ubuntu/.ssh/authorized_keys
+rm -f /var/lib/systemd/random-seed /var/lib/docker/engine-id
+cloud-init clean --logs --machine-id --configs network ssh_config
+rm -rf /var/log/journal/*
+# This script itself, which is no part of a slot.
+rm -f -- "$0"
+sync
+fstrim /
+echo "runnerd-slot-clean: cleaned"
+"""
 # On a Mac that serves only on AC power: how often the power source is checked (Pool.watch_power, Slot.park).
 POWER_POLL_SECONDS = 30
 # While serving, run checks this often whether a slot has crashed.
