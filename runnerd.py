@@ -13,6 +13,7 @@ Commands:
   run      keep every slot serving jobs until stopped
   status   show the slots
   destroy  delete the slots
+  slot-image-id  print the ID of the slot image the config asks for: a SHA-256 of what goes into it
 
 Stopping `run`: the first SIGINT or SIGTERM drains (no new runners; idle ones are deregistered; busy ones finish their
 job). A second one stops runnerd at once, without waiting for a slot busy with its VM. It doesn't stop the VMs: a job
@@ -23,10 +24,12 @@ Python 3.9 or later, standard library only.
 
 import argparse
 import contextlib
+import hashlib
 import http.client
 import json
 import logging
 import os
+import platform
 import re
 import select
 import signal
@@ -600,6 +603,14 @@ DIAGNOSE_LINE_LENGTH = 300
 PURGE_SECONDS = 120
 # The Multipass snap's daemon, as systemd and its journal name it.
 MULTIPASSD_UNIT = "snap.multipass.multipassd"
+# The slot image (see SlotImage): how its slot's disk is exported, as qemu-img's arguments before the disk and the
+# file. A compressed qcow2, which Multipass's own qemu reads: on EC2, 4.3 GB of disk made a file of 1.68 GB in 29 s
+# (m7i-flex.xlarge, 2026-12-24). They are part of the image's ID.
+SLOT_IMAGE_CONVERT = ["convert", "-O", "qcow2", "-c", "-m", "8", "-o", "compression_type=zstd,compat=1.1"]
+# What SlotImage itself does to make the image, as a number: its steps and their order, which the ID's other inputs
+# don't show. Raise it with any change to them that changes what an image holds, so that no host takes an image made
+# the old way for one made the new way.
+SLOT_IMAGE_RECIPE = 1
 # A slot's stop, restore and start take this lock, so the multipass daemon is asked for one change at a time.
 LIFECYCLE = threading.Lock()
 RETRY_SECONDS = 60
@@ -679,6 +690,10 @@ class SlotContentsError(MultipassError):
     it, and the slot's build fails. The message says what failed. With reset: "relaunch", the slot retries, as for any
     MultipassError.
     """
+
+
+class SlotImageError(Exception):
+    """The slot image's ID couldn't be told: the message says why."""
 
 
 class GitHubError(Exception):
@@ -2980,6 +2995,83 @@ def build(config: Config, multipass: Multipass, force: bool) -> int:
     return Build(config, multipass, force, sys.platform.startswith("linux")).run()
 
 
+class SlotImage:  # pylint: disable=too-few-public-methods
+    """
+    The slot image: one slot's disk, as a file that hosts make their slots from, in place of building each slot from
+    base.yaml and downloading the same packages on every host.
+
+    image_id() names the image by what goes into it. Hosts that share an image name it so: a host that finds none
+    under its ID makes one.
+    """
+
+    def __init__(self, config: Config) -> None:
+        """
+        :param config: the settings the image is made from: image, cloud_init, disk and the contents.
+        """
+        self.config = config
+
+    # --- Public methods ---
+
+    def image_id(self) -> str:
+        """
+        The image's ID: a SHA-256, in hex, of everything that decides what the image holds. Two configs with one ID
+        ask for the same image:
+
+        - the cloud-init file's bytes (base.yaml's, with its runner's version), whatever the file's path;
+        - the config's image and disk, as Config reads them, their defaults included;
+        - the contents, as they reach the slot (SlotContents.document()), and the script that installs them;
+        - the clean-up's script, how the disk is exported (SLOT_IMAGE_CONVERT), and SLOT_IMAGE_RECIPE;
+        - the machine's architecture: an image boots only on the one it was made on.
+
+        Nothing else of the config counts: host, runner_prefix, slots, cpus, memory, labels, org and the token's
+        settings change no byte of the image, and neither does the order of the config's keys or its white space. The
+        ID covers what is asked for, not what that resolved to: not the packages' versions, nor the build of Ubuntu
+        that the name noble stood for that day.
+
+        It reads the config and the cloud-init file, and nothing else: it needs no Multipass, no root and no network.
+
+        :return: the ID: 64 hex digits.
+        :raises SlotImageError: when the cloud-init file can't be read.
+        """
+        try:
+            with open(self.config.cloud_init, "rb") as cloud_init_file:
+                cloud_init = cloud_init_file.read()
+        except OSError as error:
+            raise SlotImageError(f"could not read the cloud-init file: {error}") from error
+        inputs = {
+            "architecture": platform.machine(),
+            "clean_script_sha256": hashlib.sha256(SLOT_CLEAN_SCRIPT.encode()).hexdigest(),
+            "cloud_init_sha256": hashlib.sha256(cloud_init).hexdigest(),
+            "contents": json.loads(self.config.contents.document()),
+            "contents_script_sha256": hashlib.sha256(SLOT_CONTENTS_SCRIPT.encode()).hexdigest(),
+            "disk": self.config.disk,
+            "export": SLOT_IMAGE_CONVERT,
+            "image": self.config.image,
+            "recipe": SLOT_IMAGE_RECIPE,
+        }
+        # One spelling for one set of inputs: the keys sorted, no white space, ASCII alone.
+        document = json.dumps(inputs, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+        LOG.debug("the slot image's ID is the SHA-256 of %s", document)
+        return hashlib.sha256(document.encode()).hexdigest()
+
+
+def slot_image_id(config: Config) -> int:
+    """
+    Prints the ID of the slot image the config asks for (see SlotImage.image_id): one line, and nothing else on
+    standard output.
+
+    :param config: the host's settings.
+    :return: 0 once the ID is printed; 1 when it can't be told, with the cause in the log.
+    """
+    try:
+        image_id = SlotImage(config).image_id()
+    except SlotImageError as error:
+        LOG.error("no ID for the slot image: %s", error)
+        return 1
+    print(image_id)
+    return 0
+
+
 class Pool:
     """
     The slots of `run`, and how they stop. The first SIGINT or SIGTERM drains: no new runners, idle ones are
@@ -3250,19 +3342,25 @@ class UncaughtErrors:
 
 def main() -> int:
     """
-    The command line: runnerd.py build|run|status|destroy --config <host>.json.
+    The command line: runnerd.py build|run|status|destroy|slot-image-id --config <host>.json.
 
     :return: the command's exit code.
     """
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("command", choices=["build", "run", "status", "destroy"])
+    parser.add_argument("command", choices=["build", "run", "status", "destroy", "slot-image-id"])
     parser.add_argument("--config", required=True, help="the host's JSON settings")
     parser.add_argument("--force", action="store_true", help="build: rebuild slots that exist")
     parser.add_argument("--debug", action="store_true", help="log every multipass command")
     parser.add_argument("--log", help="append the log to this file instead of standard output")
     args = parser.parse_args()
 
-    handler = logging.FileHandler(args.log, encoding="utf-8") if args.log else logging.StreamHandler(sys.stdout)
+    if args.log:
+        handler: logging.Handler = logging.FileHandler(args.log, encoding="utf-8")
+    elif args.command == "slot-image-id":
+        # Its standard output is the ID's alone, with --debug too: what reads it takes the whole of it for the ID.
+        handler = logging.StreamHandler(sys.stderr)
+    else:
+        handler = logging.StreamHandler(sys.stdout)
     logging.basicConfig(
         level=logging.DEBUG if args.debug else logging.INFO,
         format="%(asctime)s %(levelname)s %(message)s",
@@ -3270,6 +3368,8 @@ def main() -> int:
     )
     UncaughtErrors.install()
     config = Config(args.config)
+    if args.command == "slot-image-id":
+        return slot_image_id(config)
     multipass = Multipass(config.multipass)
     if args.command == "build":
         return build(config, multipass, args.force)
