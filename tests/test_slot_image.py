@@ -111,6 +111,63 @@ def test_what_goes_into_the_image_changes_the_id(image_id: Callable[..., str], s
     assert image_id(**settings) != image_id()
 
 
+# One field of a repository, changed: each makes another repository of InfraHouse's release repository.
+REPOSITORY_FIELDS = [
+    ("name", "another"),
+    ("url", "https://example.com/"),
+    ("suite", "jammy"),
+    ("components", ["main", "extra"]),
+    ("components", ["universe"]),
+    ("key_url", "https://example.com/key"),
+    ("key_fingerprint", "0123456789ABCDEF0123456789ABCDEF01234567"),
+]
+
+
+@pytest.mark.parametrize("field, value", REPOSITORY_FIELDS)
+def test_each_field_of_a_repository_changes_the_id(image_id: Callable[..., str], field: str, value: object) -> None:
+    """
+    A repository that differs from another in one field alone is another repository, and another image: its name, its
+    URL, its suite, its components, its key's URL and its key's fingerprint each count. Each is held against the same
+    repository with that one field as it was, not against a config without a repository.
+    """
+    changed = image_id(apt_repositories=[Release.changed(**{field: value})])
+    assert changed != image_id(apt_repositories=[RELEASE])
+    assert image_id(**{**CONTENTS, "apt_repositories": [Release.changed(**{field: value})]}) != image_id(**CONTENTS)
+
+
+def test_repositories_that_differ_in_one_field_have_ids_of_their_own(image_id: Callable[..., str]) -> None:
+    """No two of those repositories share an ID, nor does any share one with the repository they were made from."""
+    repositories = [RELEASE] + [Release.changed(**{field: value}) for field, value in REPOSITORY_FIELDS]
+    ids = [image_id(apt_repositories=[repository]) for repository in repositories]
+    assert len(set(ids)) == len(ids)
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"packages": CONTENTS["packages"][:-1]},
+        {"packages": CONTENTS["packages"] + ["packer"]},
+        {"packages": CONTENTS["packages"][:-1] + ["packer"]},
+        {"packages": list(reversed(CONTENTS["packages"]))},
+        {"prepull_images": CONTENTS["prepull_images"][:1]},
+        {"prepull_images": ["postgres:17"] + CONTENTS["prepull_images"][1:]},
+        {"prepull_images": list(reversed(CONTENTS["prepull_images"]))},
+        {"apt_repositories": []},
+        {"apt_repositories": [RELEASE, Release.changed(name="another")]},
+        {"apt_repositories": [Release.changed(name="another"), RELEASE]},
+        {"image": "jammy"},
+        {"disk": "15G"},
+    ],
+)
+def test_one_change_to_a_config_with_contents_changes_the_id(image_id: Callable[..., str], change: dict) -> None:
+    """
+    A config that has a repository, packages and images, and the same with one thing changed: a package fewer, more or
+    other, an image fewer or other, a repository more or none, another order, another image or disk. Each is another
+    image.
+    """
+    assert image_id(**{**CONTENTS, **change}) != image_id(**CONTENTS)
+
+
 def test_every_setting_that_changes_the_id_gives_an_id_of_its_own(image_id: Callable[..., str]) -> None:
     """No two of these configs share an ID: packages in a list of one or of two, a repository under another name."""
     packages = [["golang"], ["golang", "packer"], ["packer"], ["packer", "golang"]]
@@ -186,9 +243,11 @@ def test_the_architecture_changes_the_id(image_id: Callable[..., str], monkeypat
 def test_what_changes_nothing_in_the_image_leaves_the_id(image_id: Callable[..., str], settings: dict) -> None:
     """
     Who the host is, how many slots it has and how big, its labels, its organization and how it gets its token change
-    no byte of the image: hosts that differ in those share one image.
+    no byte of the image: hosts that differ in those share one image, with contents or without.
     """
     assert image_id(**settings) == image_id()
+    if not set(settings) & set(CONTENTS):
+        assert image_id(**CONTENTS, **settings) == image_id(**CONTENTS)
 
 
 def test_a_fingerprint_in_either_case_is_one_id(image_id: Callable[..., str]) -> None:
