@@ -13,6 +13,8 @@ Commands:
   run      keep every slot serving jobs until stopped
   status   show the slots
   destroy  delete the slots
+  slot-image     Linux, as root: build one slot, clean it, and export its disk to --output: the image that hosts make
+                 their slots from
   slot-image-id  print the ID of the slot image the config asks for: a SHA-256 of what goes into it
 
 Stopping `run`: the first SIGINT or SIGTERM drains (no new runners; idle ones are deregistered; busy ones finish their
@@ -603,10 +605,33 @@ DIAGNOSE_LINE_LENGTH = 300
 PURGE_SECONDS = 120
 # The Multipass snap's daemon, as systemd and its journal name it.
 MULTIPASSD_UNIT = "snap.multipass.multipassd"
-# The slot image (see SlotImage): how its slot's disk is exported, as qemu-img's arguments before the disk and the
-# file. A compressed qcow2, which Multipass's own qemu reads: on EC2, 4.3 GB of disk made a file of 1.68 GB in 29 s
-# (m7i-flex.xlarge, 2026-12-24). They are part of the image's ID.
+# The slot that the slot image is made from (see SlotImage). No pool has a slot of this name: a pool's slots are
+# <host>-<n>, and end in a number. The name holds nothing of the config, so the image holds nothing of the host that
+# made it.
+SLOT_IMAGE_NAME = "runnerd-slot-image"
+# Where the Multipass snap keeps an instance's files, in a directory of the instance's name: its disk among them.
+MULTIPASS_INSTANCES = "/var/snap/multipass/common/data/multipassd/vault/instances"
+# How a slot's disk ends there: a slot launched from Ubuntu's image has a *.img, and one launched from an image file has
+# a file of that file's name, slot.qcow2 say. Other files are beside it, cloud-init-config.iso among them.
+SLOT_IMAGE_DISKS = (".img", ".qcow2")
+# qemu-img, of Ubuntu's package qemu-utils, by its full path: it exports the disk.
+QEMU_IMG = "/usr/bin/qemu-img"
+# How the disk is exported, as qemu-img's arguments before the disk and the file. A compressed qcow2, which Multipass's
+# own qemu reads: on EC2, 4.3 GB of disk made a file of 1.68 GB in 29 s (m7i-flex.xlarge, 2026-12-24). They are part of
+# the image's ID.
 SLOT_IMAGE_CONVERT = ["convert", "-O", "qcow2", "-c", "-m", "8", "-o", "compression_type=zstd,compat=1.1"]
+# The export is written to a file of the output's name with this added, which gets the output's name once it is whole.
+SLOT_IMAGE_PARTIAL = ".partial"
+# slot-image's waits after the slot's build, which has Build's bounds. On EC2 the second boot, the clean-up and the
+# stop took 17 s together, and the export 29 s (2026-12-24); the test that measured them gave the boot and the clean-up
+# 300 s each, and a stop 120 s. The clean-up's script waits up to 240 s itself, for its boot's cloud-init. The export
+# has over 20 times what it took there: room for a bigger disk, or fewer vCPUs.
+SLOT_IMAGE_START_SECONDS = 300
+SLOT_IMAGE_CLEAN_SECONDS = 300
+SLOT_IMAGE_STOP_SECONDS = 120
+SLOT_IMAGE_EXPORT_SECONDS = 600
+# How much of a line that the clean-up or qemu-img said an error carries.
+SLOT_IMAGE_SAID_CHARACTERS = 500
 # What SlotImage itself does to make the image, as a number: its steps and their order, which the ID's other inputs
 # don't show. Raise it with any change to them that changes what an image holds, so that no host takes an image made
 # the old way for one made the new way.
@@ -693,7 +718,10 @@ class SlotContentsError(MultipassError):
 
 
 class SlotImageError(Exception):
-    """The slot image's ID couldn't be told: the message says why."""
+    """
+    The slot image couldn't be made, or its ID couldn't be told: the message says which step failed, and why. No file
+    has the output's name then, unless an earlier run left one, which is untouched.
+    """
 
 
 class GitHubError(Exception):
@@ -2651,10 +2679,13 @@ class Slot(threading.Thread):
         return "Off" if self.multipass.hyperv_state(self.slot) == "Off" else state
 
 
-class Build:  # pylint: disable=too-few-public-methods
+class Build:  # pylint: disable=too-few-public-methods,too-many-instance-attributes
     """
     build: launches every slot from the cloud-init file at once, a thread each; once they have all launched, installs
     the pool's contents in each (see SlotContents), stops it, and snapshots it.
+
+    For the slot image (see SlotImage), it builds one slot instead, under a name of its own (image_slot), whatever the
+    config's slots: the same way, bounded, and stopped without a snapshot, since its disk is exported.
 
     Bounded (Linux), each launch has a budget (see Multipass.launch), and a slot whose launch hangs (MultipassTimeout)
     is looked into (_diagnose) and deleted (_purge), and launched again once the other slots have launched: the slots
@@ -2681,17 +2712,22 @@ class Build:  # pylint: disable=too-few-public-methods
     120 s sooner.
     """
 
-    def __init__(self, config: Config, multipass: Multipass, force: bool, bounded: bool):
+    def __init__(
+        self, config: Config, multipass: Multipass, force: bool, bounded: bool, image_slot: Optional[str] = None
+    ):
         """
         :param config: the host's settings.
         :param multipass: the multipass CLI.
         :param force: whether a slot that exists is deleted and built again.
         :param bounded: whether each wait has the Linux bounds above, and a hang is retried.
+        :param image_slot: for the slot image: the name of the one slot to build, in place of the config's slots. It
+            gets no snapshot. Left out, build's own case: the config's slots.
         """
         self.config = config
         self.multipass = multipass
         self.force = force
         self.bounded = bounded
+        self.image_slot = image_slot
         if bounded:
             self.list_timeout, self.snapshot_timeout = BUILD_LIST_SECONDS, BUILD_SNAPSHOT_SECONDS
             self.contents_timeout = CONTENTS_SECONDS
@@ -2715,7 +2751,7 @@ class Build:  # pylint: disable=too-few-public-methods
 
         :return: 0 when every slot is built (or already exists, without force), 1 otherwise.
         """
-        names = self.config.slot_names()
+        names = [self.image_slot] if self.image_slot else self.config.slot_names()
         if self.config.contents.empty:
             LOG.info("the slots get base.yaml's setup alone: the config names no packages, apt repositories or images")
         else:
@@ -2859,7 +2895,8 @@ class Build:  # pylint: disable=too-few-public-methods
 
     def _snapshot(self, name: str) -> None:
         """
-        Stops a slot that has launched and has its contents, and takes its clean snapshot (with reset: "snapshot").
+        Stops a slot that has launched and has its contents, and takes its clean snapshot (with reset: "snapshot"; never
+        of the slot image's slot).
 
         :param name: the slot.
         :raises MultipassError: when the slot doesn't stop, or the snapshot fails.
@@ -2870,7 +2907,7 @@ class Build:  # pylint: disable=too-few-public-methods
             self.multipass.run("stop", name, timeout=BUILD_STOP_SECONDS)
         else:
             self.multipass.stop(name)
-        if self.config.reset == "snapshot":
+        if self.config.reset == "snapshot" and not self.image_slot:
             self.multipass.snapshot(name, timeout=self.snapshot_timeout)
 
     def _launch_one(self, name: str, again: bool) -> None:
@@ -2887,6 +2924,8 @@ class Build:  # pylint: disable=too-few-public-methods
                     LOG.info("[%s] exists; --force rebuilds it", name)
                     self.built.append(name)
                     return
+                if self.image_slot:
+                    LOG.info("[%s] an earlier run left it: deleting it first", name)
                 if self.bounded:
                     # The list above found it: no second one, as Multipass.delete would make.
                     self.multipass.run("delete", "--purge", name, timeout=PURGE_SECONDS)
@@ -2995,22 +3034,69 @@ def build(config: Config, multipass: Multipass, force: bool) -> int:
     return Build(config, multipass, force, sys.platform.startswith("linux")).run()
 
 
-class SlotImage:  # pylint: disable=too-few-public-methods
+class SlotImage:
     """
     The slot image: one slot's disk, as a file that hosts make their slots from, in place of building each slot from
-    base.yaml and downloading the same packages on every host.
+    base.yaml and downloading the same packages on every host. A config makes slots from it with image, the file as a
+    file:// URL, and cloud_init, slot.yaml: build needs nothing more for it.
+
+    make() makes the image, on Linux, as root:
+
+    1. It builds one slot, SLOT_IMAGE_NAME, whatever the config's slots: as build builds a pool's on Linux (see Build),
+       from the config's image, cloud_init, cpus, memory, disk and contents, every wait bounded, a hung launch looked
+       into and launched once more, the contents checked, the slot stopped. A slot of that name that an earlier run
+       left is deleted first. No snapshot is taken.
+    2. It boots the slot once more, which also shows that the slot boots, and runs SLOT_CLEAN_SCRIPT in it, as root. The
+       script reaches the slot as the other scripts do, on multipass transfer's standard input, which is a pipe. Only
+       its last line, SLOT_CLEANED, says that it ran to its end: its exit code doesn't.
+    3. It stops the slot, and forces it off if it doesn't stop: the clean-up has synced its disk. Nothing boots the
+       slot again after that.
+    4. It exports the slot's one disk with qemu-img (SLOT_IMAGE_CONVERT) to a file beside the output.
+    5. It deletes the slot, and only then gives the file the output's name.
+
+    A step that fails ends it: no file has the output's name unless an earlier run left one, which is untouched; the
+    file beside it is removed; and the slot is left as it is, to be looked into, until the next run deletes it (but a
+    slot whose launch hung twice, which Build has looked into and deleted). So the output is there only when the image
+    is whole and nothing is left of its making. The token is never read.
+
+    Every wait has a bound. The build's are Build's: 1350 s with no hang, 1950 s when the launch hangs once and works
+    the second time. After it: the boot (SLOT_IMAGE_START_SECONDS, 300 s), the script's transfer
+    (CONTENTS_TRANSFER_SECONDS, 30 s), the clean-up (SLOT_IMAGE_CLEAN_SECONDS, 300 s), the stop and the forced one
+    (SLOT_IMAGE_STOP_SECONDS, 120 s each), the export (SLOT_IMAGE_EXPORT_SECONDS, 600 s) and the delete
+    (PURGE_SECONDS, 120 s): 1590 s. In all, 3540 s at most, under an hour. On EC2 the same steps, run as a script,
+    took about 4 minutes (m7i-flex.xlarge, ec2.json's 16 packages, 2026-12-24): 187 s for the slot, 17 s for the boot,
+    the clean-up and the stop, 29 s for the export.
 
     image_id() names the image by what goes into it. Hosts that share an image name it so: a host that finds none
     under its ID makes one.
     """
 
-    def __init__(self, config: Config) -> None:
+    def __init__(self, config: Config, multipass: Multipass) -> None:
         """
-        :param config: the settings the image is made from: image, cloud_init, disk and the contents.
+        :param config: the settings the image is made from: image, cloud_init, cpus, memory, disk and the contents.
+        :param multipass: the multipass CLI, which make() runs; image_id() doesn't.
         """
         self.config = config
+        self.multipass = multipass
+        self.name = SLOT_IMAGE_NAME
+        # Whether the slot is there for a failure to leave: from its build until its deletion, unless its launch hung
+        # twice, when Build deleted it.
+        self.slot_left = False
 
     # --- Public methods ---
+
+    @staticmethod
+    def check_host() -> None:
+        """
+        The image is made on Linux, as root: Multipass keeps a slot's disk where only root reads it, and the waits'
+        bounds and the retry of a hung launch are build's on Linux.
+
+        :raises SlotImageError: anywhere else, and for any other user.
+        """
+        if not sys.platform.startswith("linux"):
+            raise SlotImageError(f"slot-image runs on Linux only, as root: this is {sys.platform}")
+        if os.geteuid() != 0:
+            raise SlotImageError("slot-image runs on Linux only, as root: run it as root")
 
     def image_id(self) -> str:
         """
@@ -3054,6 +3140,292 @@ class SlotImage:  # pylint: disable=too-few-public-methods
         LOG.debug("the slot image's ID is the SHA-256 of %s", document)
         return hashlib.sha256(document.encode()).hexdigest()
 
+    def make(self, output: str) -> None:
+        """
+        Makes the image, and gives it the output's name once it is whole and its slot is deleted (see the class).
+        Before the slot's build, it checks what would fail the run only after it: the host, qemu-img, the output's
+        directory and the cloud-init file.
+
+        :param output: the image's file. Multipass reads an image only where its snap may: under
+            /var/snap/multipass/common, say.
+        :raises SlotImageError: when this isn't Linux, or root; when qemu-img, the output's directory or the cloud-init
+            file is missing; when the slot isn't built; or when the clean-up, the export or the image's naming fails.
+        :raises MultipassError: when a multipass command of the later steps fails or runs out of its time.
+        """
+        self.check_host()
+        started = time.monotonic()
+        output = os.path.abspath(output)
+        self._check_export(output)
+        partial = output + SLOT_IMAGE_PARTIAL
+        LOG.info("making the slot image %s, from %s and the config's contents", self.image_id(), self.config.cloud_init)
+        try:
+            self._build()
+            self._clean()
+            self._stop()
+            self._export(partial)
+            self._delete()
+            size = self._name(partial, output)
+        except (SlotImageError, MultipassError):
+            if self.slot_left:
+                LOG.error(
+                    "[%s] left as it is, to be looked into: multipass list says whether it is there, and how; "
+                    "multipass exec %s -- <command> boots it and runs a command in it. The next slot-image deletes it "
+                    "first",
+                    self.name,
+                    self.name,
+                )
+            raise
+        finally:
+            self._discard(partial)
+        LOG.info(
+            "the slot image is %s: %d bytes (%.2f GB), made in %d s", output, size, size / 1e9, self._since(started)
+        )
+
+    # --- Private methods ---
+
+    def _build(self) -> None:
+        """
+        Builds the image's slot, stopped, as build builds a pool's on Linux, and deletes one an earlier run left first.
+
+        :raises SlotImageError: when it isn't built: the log has the cause, as build logs it.
+        """
+        started = time.monotonic()
+        LOG.info(
+            "[%s] building the image's slot, from %s: %d CPUs, %s of memory, a disk of %s",
+            self.name,
+            self.config.image,
+            self.config.cpus,
+            self.config.memory,
+            self.config.disk,
+        )
+        slot_build = Build(self.config, self.multipass, force=True, bounded=True, image_slot=self.name)
+        code = slot_build.run()
+        self.slot_left = slot_build.hung_twice is None
+        if code != 0:
+            raise SlotImageError(f"{self.name}, the image's slot, wasn't built: the cause is above")
+        LOG.info("[%s] built and stopped, in %d s", self.name, self._since(started))
+
+    @staticmethod
+    def _check_export(output: str) -> None:
+        """
+        What the export needs, checked before the slot is built: qemu-img, and a directory for the output.
+
+        :param output: the image's file, by its full path.
+        :raises SlotImageError: when qemu-img isn't installed, or the output can't be written where it is to go.
+        """
+        if not (os.path.isfile(QEMU_IMG) and os.access(QEMU_IMG, os.X_OK)):
+            raise SlotImageError(
+                f"there is no {QEMU_IMG}, which exports the slot's disk: install the package qemu-utils "
+                "(apt-get install qemu-utils)"
+            )
+        if not os.path.isdir(os.path.dirname(output)):
+            raise SlotImageError(f"the output's directory, {os.path.dirname(output)}, isn't there")
+        if os.path.isdir(output):
+            raise SlotImageError(f"the output, {output}, is a directory: name the image's file")
+
+    def _clean(self) -> None:
+        """
+        Boots the slot once more, sends it SLOT_CLEAN_SCRIPT, and runs the script in it, as root.
+
+        :raises SlotImageError: when the script fails, or exits 0 without SLOT_CLEANED as the last line it printed: it
+            never ran, or stopped half-way.
+        :raises MultipassError: when the slot doesn't boot, the script can't be sent, or a step runs out of its time.
+        """
+        started = time.monotonic()
+        LOG.info("[%s] booting it once more, to clean it", self.name)
+        self.multipass.run("start", self.name, timeout=SLOT_IMAGE_START_SECONDS)
+        self.multipass.run(
+            "transfer",
+            "-",
+            f"{self.name}:{SLOT_CLEAN_SCRIPT_PATH}",
+            timeout=CONTENTS_TRANSFER_SECONDS,
+            stdin=SLOT_CLEAN_SCRIPT.encode(),
+        )
+        result = self.multipass.run(
+            "exec",
+            self.name,
+            "--",
+            "sudo",
+            "bash",
+            SLOT_CLEAN_SCRIPT_PATH,
+            check=False,
+            timeout=SLOT_IMAGE_CLEAN_SECONDS,
+        )
+        printed = self._lines(result.stdout)
+        if result.returncode != 0:
+            said = self._lines(result.stderr)
+            cause = said[-1] if said else "it said nothing on its standard error"
+            raise SlotImageError(f"the clean-up failed in {self.name} (exit {result.returncode}): {cause}")
+        if not printed or printed[-1] != SLOT_CLEANED:
+            last = f"it printed {printed[-1]!r} last" if printed else "it printed nothing"
+            raise SlotImageError(
+                f"the clean-up exited 0 in {self.name} without its last line, {SLOT_CLEANED!r}: {last}. Its script "
+                "never ran, or didn't run to its end: nothing is exported"
+            )
+        LOG.info("[%s] booted once more and cleaned, in %d s", self.name, self._since(started))
+
+    def _delete(self) -> None:
+        """
+        Deletes the slot, once its disk is exported.
+
+        :raises MultipassError: when it can't be deleted: the image doesn't get its name then.
+        """
+        started = time.monotonic()
+        self.multipass.run("delete", "--purge", self.name, timeout=PURGE_SECONDS)
+        self.slot_left = False
+        LOG.info("[%s] deleted, in %d s", self.name, self._since(started))
+
+    @staticmethod
+    def _discard(partial: str) -> None:
+        """
+        Removes the file the export was written to, if it is still there: it is, after a failure.
+
+        :param partial: the file.
+        """
+        try:
+            os.remove(partial)
+        except FileNotFoundError:
+            pass
+        except OSError as error:
+            LOG.warning("could not remove %s: %s", partial, error)
+
+    def _disk(self) -> str:
+        """
+        :return: the slot's disk: the one file in the slot's directory that ends as a disk does (SLOT_IMAGE_DISKS).
+        :raises SlotImageError: when the directory can't be listed, or holds no such file, or more than one: the error
+            names what it holds.
+        """
+        directory = os.path.join(MULTIPASS_INSTANCES, self.name)
+        try:
+            found = sorted(os.listdir(directory))
+        except OSError as error:
+            raise SlotImageError(f"could not look for {self.name}'s disk: {error}") from error
+        disks = [
+            name for name in found if name.endswith(SLOT_IMAGE_DISKS) and os.path.isfile(os.path.join(directory, name))
+        ]
+        if len(disks) != 1:
+            ends = " or ".join(SLOT_IMAGE_DISKS)
+            raise SlotImageError(
+                f"{self.name} has {len(disks) or 'no'} disk{'' if len(disks) == 1 else 's'} in {directory}, where a "
+                f"slot has one file that ends in {ends}: found {', '.join(found) or 'nothing'}"
+            )
+        return os.path.join(directory, disks[0])
+
+    def _export(self, partial: str) -> None:
+        """
+        Exports the stopped slot's disk with qemu-img, by its full path, and has the file's bytes on the disk before it
+        returns.
+
+        :param partial: the file to write, beside the output.
+        :raises SlotImageError: when the disk isn't found, or qemu-img fails, runs out of its time, or leaves no file
+            or an empty one.
+        """
+        started = time.monotonic()
+        disk = self._disk()
+        argv = [QEMU_IMG, *SLOT_IMAGE_CONVERT, disk, partial]
+        LOG.info("[%s] exporting its disk, %s", self.name, disk)
+        LOG.debug("%s", " ".join(argv))
+        try:
+            result = subprocess.run(
+                argv, stdin=subprocess.DEVNULL, capture_output=True, timeout=SLOT_IMAGE_EXPORT_SECONDS, check=False
+            )
+        except subprocess.TimeoutExpired as error:
+            raise SlotImageError(f"the export of {disk} took over {SLOT_IMAGE_EXPORT_SECONDS} s") from error
+        except OSError as error:
+            raise SlotImageError(f"could not run {QEMU_IMG}: {error}") from error
+        if result.returncode != 0:
+            said = self._lines(result.stderr.decode("utf-8", errors="replace"))
+            cause = said[-1] if said else "it said nothing on its standard error"
+            raise SlotImageError(f"the export of {disk} failed: qemu-img exited {result.returncode}: {cause}")
+        try:
+            with open(partial, "rb+") as exported:
+                os.fsync(exported.fileno())
+                size = os.fstat(exported.fileno()).st_size
+            used = os.path.getsize(disk)
+        except OSError as error:
+            raise SlotImageError(f"qemu-img exited 0, but the export can't be read: {error}") from error
+        if size == 0:
+            raise SlotImageError(f"qemu-img exited 0 and left an empty file for {disk}")
+        LOG.info(
+            "[%s] exported in %d s: a disk of %d bytes to a file of %d bytes",
+            self.name,
+            self._since(started),
+            used,
+            size,
+        )
+
+    @staticmethod
+    def _lines(said: str) -> List[str]:
+        """
+        :param said: what a program printed.
+        :return: its lines that hold anything, stripped, and cut to SLOT_IMAGE_SAID_CHARACTERS.
+        """
+        return [line.strip()[:SLOT_IMAGE_SAID_CHARACTERS] for line in said.splitlines() if line.strip()]
+
+    @staticmethod
+    def _name(partial: str, output: str) -> int:
+        """
+        Gives the exported file the output's name, in one step: the name never holds part of an image.
+
+        :param partial: the exported file, whole.
+        :param output: the image's file, by its full path, in the same directory.
+        :return: the image's size, in bytes.
+        :raises SlotImageError: when the file can't be renamed.
+        """
+        try:
+            size = os.path.getsize(partial)
+            os.replace(partial, output)
+        except OSError as error:
+            raise SlotImageError(f"the image couldn't be given its name: {error}") from error
+        return size
+
+    @staticmethod
+    def _since(started: float) -> int:
+        """
+        :param started: a time, by time.monotonic().
+        :return: the whole seconds since.
+        """
+        return int(time.monotonic() - started)
+
+    def _stop(self) -> None:
+        """
+        Stops the cleaned slot. One that doesn't stop gracefully in SLOT_IMAGE_STOP_SECONDS is forced off, which is
+        safe once the clean-up has synced its disk: what the slot writes after that isn't the image's.
+
+        :raises MultipassError: when the slot can't be forced off either.
+        """
+        started = time.monotonic()
+        try:
+            self.multipass.run("stop", self.name, timeout=SLOT_IMAGE_STOP_SECONDS)
+        except MultipassError as error:
+            LOG.warning(
+                "[%s] didn't stop gracefully (%s): forcing it off, which is safe now that the clean-up has synced its "
+                "disk",
+                self.name,
+                error,
+            )
+            self.multipass.run("stop", "--force", self.name, timeout=SLOT_IMAGE_STOP_SECONDS)
+        LOG.info("[%s] stopped, in %d s", self.name, self._since(started))
+
+
+def slot_image(config_file: str, output: str) -> int:
+    """
+    Makes the slot image a config asks for (see SlotImage.make): on Linux, as root. Elsewhere it says so, before it
+    reads the config or runs anything.
+
+    :param config_file: the config's path.
+    :param output: the image's file.
+    :return: 0 once the image has the output's name; 1 otherwise, with the cause in the log.
+    """
+    try:
+        SlotImage.check_host()
+        config = Config(config_file)
+        SlotImage(config, Multipass(config.multipass)).make(output)
+    except (SlotImageError, MultipassError) as error:
+        LOG.error("no slot image: %s", error)
+        return 1
+    return 0
+
 
 def slot_image_id(config: Config) -> int:
     """
@@ -3064,7 +3436,7 @@ def slot_image_id(config: Config) -> int:
     :return: 0 once the ID is printed; 1 when it can't be told, with the cause in the log.
     """
     try:
-        image_id = SlotImage(config).image_id()
+        image_id = SlotImage(config, Multipass(config.multipass)).image_id()
     except SlotImageError as error:
         LOG.error("no ID for the slot image: %s", error)
         return 1
@@ -3342,17 +3714,20 @@ class UncaughtErrors:
 
 def main() -> int:
     """
-    The command line: runnerd.py build|run|status|destroy|slot-image-id --config <host>.json.
+    The command line: runnerd.py build|run|status|destroy|slot-image|slot-image-id --config <host>.json.
 
     :return: the command's exit code.
     """
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("command", choices=["build", "run", "status", "destroy", "slot-image-id"])
+    parser.add_argument("command", choices=["build", "run", "status", "destroy", "slot-image", "slot-image-id"])
     parser.add_argument("--config", required=True, help="the host's JSON settings")
     parser.add_argument("--force", action="store_true", help="build: rebuild slots that exist")
+    parser.add_argument("--output", help="slot-image: the file the image is written to")
     parser.add_argument("--debug", action="store_true", help="log every multipass command")
     parser.add_argument("--log", help="append the log to this file instead of standard output")
     args = parser.parse_args()
+    if args.command == "slot-image" and not args.output:
+        parser.error("slot-image needs --output: the file the image is written to")
 
     if args.log:
         handler: logging.Handler = logging.FileHandler(args.log, encoding="utf-8")
@@ -3367,6 +3742,8 @@ def main() -> int:
         handlers=[handler],
     )
     UncaughtErrors.install()
+    if args.command == "slot-image":
+        return slot_image(args.config, args.output)
     config = Config(args.config)
     if args.command == "slot-image-id":
         return slot_image_id(config)
@@ -3381,9 +3758,7 @@ def main() -> int:
                 "starting no slot: %s (runnerd-slot-rules.service loads the rules: see the README, Setup: Linux)", error
             )
             return 1
-    if args.command == "status":
-        return status(config, multipass)
-    return destroy(config, multipass)
+    return status(config, multipass) if args.command == "status" else destroy(config, multipass)
 
 
 if __name__ == "__main__":
