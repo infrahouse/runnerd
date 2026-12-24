@@ -438,14 +438,6 @@ with runnerd.SlotImageLock(sys.argv[1]):
 """
 
 
-def open_bytes(path: str) -> bytes:
-    """
-    :param path: a file.
-    :return: what it holds.
-    """
-    return pathlib.Path(path).read_bytes()
-
-
 class ImageHost(FakeSlots):  # pylint: disable=too-many-instance-attributes,too-many-public-methods
     """
     A Linux host that makes the slot image, as root, behind a FakeMultipassCLI. Besides FakeSlots' launches, it has a
@@ -544,7 +536,8 @@ class ImageHost(FakeSlots):  # pylint: disable=too-many-instance-attributes,too-
         if "export" in self.breaks or not os.path.isfile(disk):
             return 1, "", f"qemu-img: warning: a line before\nqemu-img: Could not open '{disk}': the test broke it\n"
         if self.writes:
-            self.write(target, self.exported if self.exported is not None else b"qcow2 of " + open_bytes(disk))
+            converted = b"qcow2 of " + pathlib.Path(disk).read_bytes()
+            self.write(target, self.exported if self.exported is not None else converted)
         return 0, "", ""
 
     def delete(self, args: List[str]) -> Answer:

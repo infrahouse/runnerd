@@ -830,18 +830,22 @@ The exit code is 0 only when the image is there. A step that fails ends the run 
   and delete it. And the rename of step 6, on a full disk, say: the slot is deleted by then, and the log says so.
 - The log says which step failed and why, and for a run that succeeds, how long each step took and the image's size.
 
-Before it builds anything, `slot-image` refuses:
+What `slot-image` refuses, it refuses before it builds anything. First, before it reads the config or opens its
+log, so that nothing is written, and it says so on standard error:
 
-- a host that isn't Linux, or a user that isn't root. It says so on standard error before it reads the config or
-  opens its log, so that nothing is written elsewhere;
-- a `--log` that names the image's file, as the same path, as another spelling of it, or as a link to it: the log
-  would be written into the image. Said on standard error too, before the log is opened. The config, its cloud-init
-  file and the lock's file are held apart from the output the same way: the image would replace them;
+- a host that isn't Linux, or a user that isn't root;
 - an output, or a log, that names no file (it ends in a slash, or in `.` or `..`), or whose directory isn't there.
   The directory is the one the file system finds, links followed as they come: where `d/link` is a link,
   `d/link/../out` is not `d/out`, and where `d/missing` isn't there, `d/missing/../out` is no file at all. Each path
-  is resolved once, and the result is what is compared, opened and renamed. An output whose name is a directory's, a
-  device's, a pipe's or a socket's is refused too; one that is a link is replaced itself, not what it leads to;
+  is resolved once, and the result is what is compared, opened and renamed;
+- a `--log` or a `--config` that names the image's file, as the same path, as another spelling of it, or as a link
+  to it: the log would be written into the image, and the image would replace the config.
+
+Then, with the config read, and in its log:
+
+- an output that is the config's cloud-init file or the lock's file, by the same test;
+- an output whose name is a directory's, a device's, a pipe's or a socket's. One that is a link is replaced itself,
+  not what it leads to;
 - a host without `/usr/bin/qemu-img` (it names the package), and a cloud-init file it can't read;
 - a host where another `slot-image` holds the lock.
 
