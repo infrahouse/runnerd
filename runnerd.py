@@ -138,6 +138,9 @@ CONTENTS_FINGERPRINT = re.compile(r"[0-9A-F]{40}|[0-9A-F]{64}")
 # Where runnerd puts a pool's contents in a slot, as a JSON document, and the script that installs them.
 CONTENTS_PATH = "/tmp/runnerd-slot-contents.json"
 CONTENTS_SCRIPT_PATH = "/tmp/runnerd-slot-contents.py"
+# What SLOT_CONTENTS_SCRIPT prints last, once the contents are in: for the slot image, SlotContents.install takes
+# nothing less for proof that the script ran to its end. The tests hold the script's own line to it.
+CONTENTS_INSTALLED = "runnerd-slot-contents: the pool's contents are in"
 # The script that installs a pool's contents in a slot, as root, run by SlotContents.install.
 SLOT_CONTENTS_SCRIPT = r'''#!/usr/bin/python3
 """
@@ -620,8 +623,12 @@ QEMU_IMG = "/usr/bin/qemu-img"
 # own qemu reads: on EC2, 4.3 GB of disk made a file of 1.68 GB in 29 s (m7i-flex.xlarge, 2026-12-24). They are part of
 # the image's ID.
 SLOT_IMAGE_CONVERT = ["convert", "-O", "qcow2", "-c", "-m", "8", "-o", "compression_type=zstd,compat=1.1"]
-# The export is written to a file of the output's name with this added, which gets the output's name once it is whole.
+# The export is written to a new file beside the output, <output>.<8 hex digits> and this, which gets the output's name
+# once it is whole (see StagedImage).
 SLOT_IMAGE_PARTIAL = ".partial"
+# The file whose lock a slot-image holds while it makes an image, so that one runs at a time on a host (see
+# SlotImageLock). In /run, where only root creates a file, and which every boot empties.
+SLOT_IMAGE_LOCK = "/run/runnerd-slot-image.lock"
 # slot-image's waits after the slot's build, which has Build's bounds. On EC2 the second boot, the clean-up and the
 # stop took 17 s together, and the export 29 s (2026-12-24); the test that measured them gave the boot and the clean-up
 # 300 s each, and a stop 120 s. The clean-up's script waits up to 240 s itself, for its boot's cloud-init. The export
@@ -757,6 +764,29 @@ def parse_dynamic_memory(raw: dict) -> dict:
     return {"minimum": minimum, "startup": startup, "maximum": maximum, "buffer": buffer}
 
 
+class LastLine:  # pylint: disable=too-few-public-methods
+    """
+    The last line that a script printed in a slot, as proof that the script ran to its end. A script that never
+    reached the slot, or that stopped half-way, can exit 0 all the same: an empty file runs without an error.
+    """
+
+    @staticmethod
+    def printed(stdout: str) -> Optional[str]:
+        """
+        The last whole line of a script's standard output. A line ends at a line feed, and only there: a carriage
+        return, a vertical tab, a form feed or another character that a terminal or str.splitlines() takes for a line's
+        end is part of its line here, and so is white space. So a line that merely ends like the one a script prints
+        last, or holds it, isn't that line.
+
+        :param stdout: the script's standard output, as Multipass.run returns it: a CRLF there is an LF already.
+        :return: the last line, without the line feed that ends it; None when the output is empty, or doesn't end in a
+            line feed: its last line isn't whole.
+        """
+        if not stdout.endswith("\n"):
+            return None
+        return stdout[:-1].rsplit("\n", 1)[-1]
+
+
 class AptRepository(NamedTuple):
     """One of a pool's apt repositories, as the config names it (see SlotContents)."""
 
@@ -855,7 +885,7 @@ class SlotContents:
         names: Set[str] = set()
         return cls([cls._repository(entry, names) for entry in listed], packages, images)
 
-    def install(self, multipass: "Multipass", name: str, budget: int) -> None:
+    def install(self, multipass: "Multipass", name: str, budget: int, proof: bool = False) -> None:
         """
         Installs the contents in a slot that has launched and whose base.yaml setup is ready, as root: sends them, as
         document(), and SLOT_CONTENTS_SCRIPT with multipass transfer, from standard input, and runs the script. No
@@ -867,8 +897,12 @@ class SlotContents:
         :param multipass: the multipass CLI.
         :param name: the slot.
         :param budget: seconds for the whole.
+        :param proof: whether the script must also say that it ran to its end: CONTENTS_INSTALLED, as the last line it
+            printed, whole (see LastLine). For the slot image, which other hosts take for one that has the contents: a
+            script that reached the slot empty, or cut short, can exit 0 without having installed them. Left out,
+            build's and a relaunch's own case: the exit code decides.
         :raises SlotContentsError: when a step fails or runs out of time; the error says what failed, as the script
-            said it.
+            said it. With proof, also when the script exits 0 without its last line.
         """
         if self.empty:
             return
@@ -892,6 +926,11 @@ class SlotContents:
             said = [line.strip() for line in result.stderr.splitlines() if line.strip()]
             cause = said[-1][:CONTENTS_CAUSE_LENGTH] if said else "it said nothing on its standard error"
             raise SlotContentsError(f"the pool's contents failed (exit {result.returncode}): {cause}")
+        if proof and LastLine.printed(result.stdout) != CONTENTS_INSTALLED:
+            raise SlotContentsError(
+                f"the pool's contents exited 0 without their script's last line, {CONTENTS_INSTALLED!r}: the script "
+                "never ran, or didn't run to its end, and the contents may not be in"
+            )
         for line in result.stdout.splitlines():
             if line.strip():
                 LOG.info("[%s] %s", name, line.strip())
@@ -2685,7 +2724,8 @@ class Build:  # pylint: disable=too-few-public-methods,too-many-instance-attribu
     the pool's contents in each (see SlotContents), stops it, and snapshots it.
 
     For the slot image (see SlotImage), it builds one slot instead, under a name of its own (image_slot), whatever the
-    config's slots: the same way, bounded, and stopped without a snapshot, since its disk is exported.
+    config's slots: the same way, bounded, and stopped without a snapshot, since its disk is exported. Its contents
+    count as installed only once their script has said so (see SlotContents.install).
 
     Bounded (Linux), each launch has a budget (see Multipass.launch), and a slot whose launch hangs (MultipassTimeout)
     is looked into (_diagnose) and deleted (_purge), and launched again once the other slots have launched: the slots
@@ -2714,14 +2754,15 @@ class Build:  # pylint: disable=too-few-public-methods,too-many-instance-attribu
 
     def __init__(
         self, config: Config, multipass: Multipass, force: bool, bounded: bool, image_slot: Optional[str] = None
-    ):
+    ) -> None:
         """
         :param config: the host's settings.
         :param multipass: the multipass CLI.
         :param force: whether a slot that exists is deleted and built again.
         :param bounded: whether each wait has the Linux bounds above, and a hang is retried.
         :param image_slot: for the slot image: the name of the one slot to build, in place of the config's slots. It
-            gets no snapshot. Left out, build's own case: the config's slots.
+            gets no snapshot, and its contents' script must say that it ran to its end (see SlotContents.install).
+            Left out, build's own case: the config's slots.
         """
         self.config = config
         self.multipass = multipass
@@ -2825,7 +2866,7 @@ class Build:  # pylint: disable=too-few-public-methods,too-many-instance-attribu
         :param name: the slot.
         """
         try:
-            self.config.contents.install(self.multipass, name, self.contents_timeout)
+            self.config.contents.install(self.multipass, name, self.contents_timeout, proof=self.image_slot is not None)
             self._snapshot(name)
             LOG.info("[%s] built", name)
             self.built.append(name)
@@ -3034,30 +3075,206 @@ def build(config: Config, multipass: Multipass, force: bool) -> int:
     return Build(config, multipass, force, sys.platform.startswith("linux")).run()
 
 
+class SlotImageLock:
+    """
+    One slot-image at a time on a host. Every run builds the same instance, SLOT_IMAGE_NAME, and deletes one that it
+    finds there: two runs at once would take each other's slot for a leftover, and one could export the other's disk
+    before it is cleaned. So a run holds this lock from before it looks for a leftover until its image has its name
+    and its staging file is gone, whatever the two runs' outputs.
+
+    The lock is flock(2)'s, on a file that only root creates, taken without waiting: a run that finds it taken fails
+    at once, and has touched nothing. The kernel drops it when its holder ends, however that ends, so no lock is ever
+    stale, and none needs breaking.
+    """
+
+    def __init__(self, path: str) -> None:
+        """
+        :param path: the lock's file: SLOT_IMAGE_LOCK.
+        """
+        self.path = path
+        self._descriptor: Optional[int] = None
+
+    def __enter__(self) -> "SlotImageLock":
+        """
+        Takes the lock, or fails at once.
+
+        :return: the lock, held.
+        :raises SlotImageError: when another run holds it, or its file can't be opened.
+        """
+        # Linux's, as slot-image is: Windows has no fcntl, and runnerd runs there too.
+        import fcntl  # pylint: disable=import-outside-toplevel
+
+        try:
+            descriptor = os.open(self.path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+        except OSError as error:
+            raise SlotImageError(f"could not open the lock of slot-image, {self.path}: {error}") from error
+        try:
+            fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as error:
+            os.close(descriptor)
+            if isinstance(error, BlockingIOError):
+                raise SlotImageError(
+                    f"another slot-image is making an image on this host (it holds {self.path}): one runs at a time, "
+                    f"since each builds {SLOT_IMAGE_NAME}. Nothing was touched"
+                ) from error
+            raise SlotImageError(f"could not take the lock of slot-image, {self.path}: {error}") from error
+        self._descriptor = descriptor
+        return self
+
+    def __exit__(
+        self,
+        exc_type: Optional[Type[BaseException]],
+        exc_value: Optional[BaseException],
+        exc_traceback: Optional[TracebackType],
+    ) -> None:
+        """
+        Gives the lock up: closing its file does.
+
+        :param exc_type: the class of the exception that ended the run, if one did.
+        :param exc_value: the exception.
+        :param exc_traceback: its traceback.
+        """
+        if self._descriptor is not None:
+            os.close(self._descriptor)
+            self._descriptor = None
+
+
+class StagedImage:
+    """
+    The file a slot image is exported to before it has the output's name: a new file beside the output, which this run
+    creates itself, exclusively, under a name that no run had before (<output>.<8 hex digits>.partial). Nothing that an
+    earlier run left, or that a link stands in for, is ever written to, published or removed:
+
+    - created with O_EXCL, it is no file that was there, and no link to the output or to anything else;
+    - sync() and publish() go on only while the path still names the file this run created, and the image has the
+      output's name only after its bytes are on the disk;
+    - leaving the with block removes the file unless it was published, and only if it is still this run's.
+
+    A run that is killed leaves its file there: nothing reads it, and it can be removed.
+    """
+
+    def __init__(self, output: str) -> None:
+        """
+        :param output: the image's file, by its full path.
+        """
+        self.output = output
+        self.path = f"{output}.{uuid.uuid4().hex[:8]}{SLOT_IMAGE_PARTIAL}"
+        self._descriptor: Optional[int] = None
+        self._published = False
+
+    def __enter__(self) -> "StagedImage":
+        """
+        Creates the file, empty, with the mode a new file gets from the process's umask.
+
+        :return: the staged image, its file there.
+        :raises SlotImageError: when the file can't be created: its directory can't be written, say.
+        """
+        try:
+            self._descriptor = os.open(
+                self.path, os.O_RDWR | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o644
+            )
+        except OSError as error:
+            raise SlotImageError(f"could not create {self.path}, the file the image is exported to: {error}") from error
+        return self
+
+    def __exit__(
+        self,
+        exc_type: Optional[Type[BaseException]],
+        exc_value: Optional[BaseException],
+        exc_traceback: Optional[TracebackType],
+    ) -> None:
+        """
+        Removes the file, unless it was published or is no longer the one this run created, and closes it.
+
+        :param exc_type: the class of the exception that ended the run, if one did.
+        :param exc_value: the exception.
+        :param exc_traceback: its traceback.
+        """
+        if self._descriptor is None:
+            return
+        try:
+            if not self._published and self._ours():
+                os.remove(self.path)
+        except OSError as error:
+            LOG.warning("could not remove %s: %s", self.path, error)
+        finally:
+            os.close(self._descriptor)
+            self._descriptor = None
+
+    # --- Public methods ---
+
+    def publish(self) -> None:
+        """
+        Gives the file the output's name, in one step: the name never holds part of an image. Call it after sync().
+
+        :raises SlotImageError: when the path no longer names this run's file, or the file can't be renamed.
+        """
+        try:
+            if not self._ours():
+                raise SlotImageError(f"{self.path} isn't the file this run exported to any more: it isn't published")
+            os.replace(self.path, self.output)
+        except OSError as error:
+            raise SlotImageError(f"the image couldn't be given its name, {self.output}: {error}") from error
+        self._published = True
+
+    def sync(self) -> int:
+        """
+        Has the exported bytes on the disk, so that the output's name is never ahead of them.
+
+        :return: the file's size, in bytes.
+        :raises SlotImageError: when the path no longer names this run's file, the file is empty, or the sync fails.
+        """
+        try:
+            if not self._ours():
+                raise SlotImageError(f"{self.path} isn't the file this run created any more: it isn't published")
+            os.fsync(self._descriptor)
+            size = os.fstat(self._descriptor).st_size
+        except OSError as error:
+            raise SlotImageError(f"the export, {self.path}, couldn't be synced to the disk: {error}") from error
+        if size == 0:
+            raise SlotImageError(f"qemu-img exited 0 and wrote nothing to {self.path}")
+        return size
+
+    # --- Private methods ---
+
+    def _ours(self) -> bool:
+        """
+        :return: whether the path still names the file this run created, and not a link or a file put in its place.
+        """
+        try:
+            there = os.lstat(self.path)
+        except FileNotFoundError:
+            return False
+        created = os.fstat(self._descriptor)
+        return (there.st_dev, there.st_ino) == (created.st_dev, created.st_ino)
+
+
 class SlotImage:
     """
     The slot image: one slot's disk, as a file that hosts make their slots from, in place of building each slot from
     base.yaml and downloading the same packages on every host. A config makes slots from it with image, the file as a
     file:// URL, and cloud_init, slot.yaml: build needs nothing more for it.
 
-    make() makes the image, on Linux, as root:
+    make() makes the image, on Linux, as root, one run at a time on a host (SlotImageLock):
 
     1. It builds one slot, SLOT_IMAGE_NAME, whatever the config's slots: as build builds a pool's on Linux (see Build),
        from the config's image, cloud_init, cpus, memory, disk and contents, every wait bounded, a hung launch looked
-       into and launched once more, the contents checked, the slot stopped. A slot of that name that an earlier run
-       left is deleted first. No snapshot is taken.
+       into and launched once more, the slot stopped. A slot of that name that an earlier run left is deleted first.
+       No snapshot is taken. The contents' script must say that it ran to its end (CONTENTS_INSTALLED): its exit code
+       alone doesn't.
     2. It boots the slot once more, which also shows that the slot boots, and runs SLOT_CLEAN_SCRIPT in it, as root. The
        script reaches the slot as the other scripts do, on multipass transfer's standard input, which is a pipe. Only
        its last line, SLOT_CLEANED, says that it ran to its end: its exit code doesn't.
     3. It stops the slot, and forces it off if it doesn't stop: the clean-up has synced its disk. Nothing boots the
        slot again after that.
-    4. It exports the slot's one disk with qemu-img (SLOT_IMAGE_CONVERT) to a file beside the output.
+    4. It exports the slot's one disk with qemu-img (SLOT_IMAGE_CONVERT) to a new file beside the output (StagedImage).
     5. It deletes the slot, and only then gives the file the output's name.
 
     A step that fails ends it: no file has the output's name unless an earlier run left one, which is untouched; the
-    file beside it is removed; and the slot is left as it is, to be looked into, until the next run deletes it (but a
-    slot whose launch hung twice, which Build has looked into and deleted). So the output is there only when the image
-    is whole and nothing is left of its making. The token is never read.
+    file beside it is removed; and the slot is left as it is, to be looked into, until the next run deletes it. Two
+    failures leave no slot: a launch that hung twice, after which Build has looked into the slot and deleted it, and
+    a rename that fails in step 5, when the slot is deleted already. So the output is there only when the image is
+    whole and nothing is left of its making. The token is never read.
 
     Every wait has a bound. The build's are Build's: 1350 s with no hang, 1950 s when the launch hangs once and works
     the second time. After it: the boot (SLOT_IMAGE_START_SECONDS, 300 s), the script's transfer
@@ -3088,8 +3305,8 @@ class SlotImage:
     @staticmethod
     def check_host() -> None:
         """
-        The image is made on Linux, as root: Multipass keeps a slot's disk where only root reads it, and the waits'
-        bounds and the retry of a hung launch are build's on Linux.
+        The image is made on Linux, as root: the bounds of the slot's build and the second launch after a hang are
+        build's on Linux, and the slot's disk is read from Multipass's own directory.
 
         :raises SlotImageError: anywhere else, and for any other user.
         """
@@ -3097,6 +3314,30 @@ class SlotImage:
             raise SlotImageError(f"slot-image runs on Linux only, as root: this is {sys.platform}")
         if os.geteuid() != 0:
             raise SlotImageError("slot-image runs on Linux only, as root: run it as root")
+
+    @classmethod
+    def check_apart(cls, output: str, what: str, path: Optional[str]) -> None:
+        """
+        The image needs a file of its own: no name of the log, which runnerd appends to before the image is made and
+        after, and no name of the config or of its cloud-init file, which the image would replace. For the log, checked
+        before its file is opened.
+
+        :param output: the image's file, as --output names it.
+        :param what: what the other file is, for the error: --log, say.
+        :param path: the other file, or None when there is none.
+        :raises SlotImageError: when both are one path once the file system has resolved them, or one file under two
+            names (a link); or when the output itself names no file (see resolve()).
+        """
+        if path is None:
+            return
+        image = cls.resolve(output)
+        same = os.path.realpath(path) in (image, os.path.realpath(image))
+        if not same and os.path.exists(path) and os.path.exists(image):
+            same = os.path.samefile(path, image)
+        if same:
+            raise SlotImageError(
+                f"{what}, {path}, and --output, {output}, are the same file: the image needs a file of its own"
+            )
 
     def image_id(self) -> str:
         """
@@ -3143,43 +3384,68 @@ class SlotImage:
     def make(self, output: str) -> None:
         """
         Makes the image, and gives it the output's name once it is whole and its slot is deleted (see the class).
-        Before the slot's build, it checks what would fail the run only after it: the host, qemu-img, the output's
-        directory and the cloud-init file.
+        Before the slot's build, it checks what would fail the run only after it: the host, the output's name and
+        directory, qemu-img and the cloud-init file. Then it takes the host's lock, and creates the file it exports to.
 
         :param output: the image's file. Multipass reads an image only where its snap may: under
             /var/snap/multipass/common, say.
-        :raises SlotImageError: when this isn't Linux, or root; when qemu-img, the output's directory or the cloud-init
-            file is missing; when the slot isn't built; or when the clean-up, the export or the image's naming fails.
+        :raises SlotImageError: when this isn't Linux, or root; when the output names no file, or is the cloud-init
+            file; when qemu-img, the output's directory or the cloud-init file is missing; when another run holds the
+            lock; when the slot isn't built; or when the clean-up, the export or the image's naming fails.
         :raises MultipassError: when a multipass command of the later steps fails or runs out of its time.
         """
         self.check_host()
         started = time.monotonic()
-        output = os.path.abspath(output)
+        self.check_apart(output, "the config's cloud_init", self.config.cloud_init)
+        output = self.resolve(output)
         self._check_export(output)
-        partial = output + SLOT_IMAGE_PARTIAL
-        LOG.info("making the slot image %s, from %s and the config's contents", self.image_id(), self.config.cloud_init)
-        try:
-            self._build()
-            self._clean()
-            self._stop()
-            self._export(partial)
-            self._delete()
-            size = self._name(partial, output)
-        except (SlotImageError, MultipassError):
-            if self.slot_left:
-                LOG.error(
-                    "[%s] left as it is, to be looked into: multipass list says whether it is there, and how; "
-                    "multipass exec %s -- <command> boots it and runs a command in it. The next slot-image deletes it "
-                    "first",
-                    self.name,
-                    self.name,
-                )
-            raise
-        finally:
-            self._discard(partial)
+        image_id = self.image_id()
+        with SlotImageLock(SLOT_IMAGE_LOCK), StagedImage(output) as staged:
+            LOG.info("making the slot image %s, from %s and the config's contents", image_id, self.config.cloud_init)
+            deleted = False
+            try:
+                self._build()
+                self._clean()
+                self._stop()
+                size = self._export(staged)
+                self._delete()
+                deleted = True
+                staged.publish()
+            except (SlotImageError, MultipassError):
+                if self.slot_left:
+                    LOG.error(
+                        "[%s] left as it is, to be looked into: multipass list says whether it is there, and how; "
+                        "multipass exec %s -- <command> boots it and runs a command in it. The next slot-image deletes "
+                        "it first",
+                        self.name,
+                        self.name,
+                    )
+                elif deleted:
+                    LOG.error(
+                        "[%s] was deleted before the image could be given its name: nothing of this run is left to "
+                        "look into, and its export is removed",
+                        self.name,
+                    )
+                raise
         LOG.info(
             "the slot image is %s: %d bytes (%.2f GB), made in %d s", output, size, size / 1e9, self._since(started)
         )
+
+    @staticmethod
+    def resolve(output: str) -> str:
+        """
+        The output's full path, as the file system reads it: its directory with every link in it followed, in the
+        order the path names them, and its last part as it is given. A path isn't tidied as text first: where d/link
+        is a link, d/link/../out is in the directory above the link's target, not in d.
+
+        :param output: the image's file, as it was named.
+        :return: its directory's real path, and its name.
+        :raises SlotImageError: when the path's last part names no file: it ends in a slash, or is . or ..
+        """
+        directory, name = os.path.split(output)
+        if name in ("", os.curdir, os.pardir):
+            raise SlotImageError(f"the output, {output}, names no file: its last part is a directory's")
+        return os.path.join(os.path.realpath(directory or os.curdir), name)
 
     # --- Private methods ---
 
@@ -3210,7 +3476,7 @@ class SlotImage:
         """
         What the export needs, checked before the slot is built: qemu-img, and a directory for the output.
 
-        :param output: the image's file, by its full path.
+        :param output: the image's file, by its full path (see resolve()).
         :raises SlotImageError: when qemu-img isn't installed, or the output can't be written where it is to go.
         """
         if not (os.path.isfile(QEMU_IMG) and os.access(QEMU_IMG, os.X_OK)):
@@ -3227,8 +3493,8 @@ class SlotImage:
         """
         Boots the slot once more, sends it SLOT_CLEAN_SCRIPT, and runs the script in it, as root.
 
-        :raises SlotImageError: when the script fails, or exits 0 without SLOT_CLEANED as the last line it printed: it
-            never ran, or stopped half-way.
+        :raises SlotImageError: when the script fails, or exits 0 without SLOT_CLEANED as the last line it printed,
+            whole (see LastLine): it never ran, or stopped half-way.
         :raises MultipassError: when the slot doesn't boot, the script can't be sent, or a step runs out of its time.
         """
         started = time.monotonic()
@@ -3251,15 +3517,21 @@ class SlotImage:
             check=False,
             timeout=SLOT_IMAGE_CLEAN_SECONDS,
         )
-        printed = self._lines(result.stdout)
         if result.returncode != 0:
             said = self._lines(result.stderr)
             cause = said[-1] if said else "it said nothing on its standard error"
             raise SlotImageError(f"the clean-up failed in {self.name} (exit {result.returncode}): {cause}")
-        if not printed or printed[-1] != SLOT_CLEANED:
-            last = f"it printed {printed[-1]!r} last" if printed else "it printed nothing"
+        last = LastLine.printed(result.stdout)
+        if last != SLOT_CLEANED:
+            # As Python writes a string, so that a character that only looks like a line's end shows.
+            if not result.stdout.strip():
+                saw = "it printed nothing"
+            elif last is None:
+                saw = f"what it printed doesn't end in a line feed: {result.stdout[-SLOT_IMAGE_SAID_CHARACTERS:]!r}"
+            else:
+                saw = f"its last line is {last[-SLOT_IMAGE_SAID_CHARACTERS:]!r}"
             raise SlotImageError(
-                f"the clean-up exited 0 in {self.name} without its last line, {SLOT_CLEANED!r}: {last}. Its script "
+                f"the clean-up exited 0 in {self.name} without its last line, {SLOT_CLEANED!r}: {saw}. Its script "
                 "never ran, or didn't run to its end: nothing is exported"
             )
         LOG.info("[%s] booted once more and cleaned, in %d s", self.name, self._since(started))
@@ -3274,20 +3546,6 @@ class SlotImage:
         self.multipass.run("delete", "--purge", self.name, timeout=PURGE_SECONDS)
         self.slot_left = False
         LOG.info("[%s] deleted, in %d s", self.name, self._since(started))
-
-    @staticmethod
-    def _discard(partial: str) -> None:
-        """
-        Removes the file the export was written to, if it is still there: it is, after a failure.
-
-        :param partial: the file.
-        """
-        try:
-            os.remove(partial)
-        except FileNotFoundError:
-            pass
-        except OSError as error:
-            LOG.warning("could not remove %s: %s", partial, error)
 
     def _disk(self) -> str:
         """
@@ -3311,18 +3569,19 @@ class SlotImage:
             )
         return os.path.join(directory, disks[0])
 
-    def _export(self, partial: str) -> None:
+    def _export(self, staged: StagedImage) -> int:
         """
-        Exports the stopped slot's disk with qemu-img, by its full path, and has the file's bytes on the disk before it
-        returns.
+        Exports the stopped slot's disk with qemu-img, by its full path, into the file this run created for it, and has
+        the file's bytes on the disk before it returns.
 
-        :param partial: the file to write, beside the output.
-        :raises SlotImageError: when the disk isn't found, or qemu-img fails, runs out of its time, or leaves no file
-            or an empty one.
+        :param staged: the file to write, beside the output.
+        :return: the exported image's size, in bytes.
+        :raises SlotImageError: when the disk isn't found, or qemu-img fails, runs out of its time, or writes nothing;
+            or when the file can't be synced, or is no longer the one this run created.
         """
         started = time.monotonic()
         disk = self._disk()
-        argv = [QEMU_IMG, *SLOT_IMAGE_CONVERT, disk, partial]
+        argv = [QEMU_IMG, *SLOT_IMAGE_CONVERT, disk, staged.path]
         LOG.info("[%s] exporting its disk, %s", self.name, disk)
         LOG.debug("%s", " ".join(argv))
         try:
@@ -3337,15 +3596,11 @@ class SlotImage:
             said = self._lines(result.stderr.decode("utf-8", errors="replace"))
             cause = said[-1] if said else "it said nothing on its standard error"
             raise SlotImageError(f"the export of {disk} failed: qemu-img exited {result.returncode}: {cause}")
+        size = staged.sync()
         try:
-            with open(partial, "rb+") as exported:
-                os.fsync(exported.fileno())
-                size = os.fstat(exported.fileno()).st_size
             used = os.path.getsize(disk)
         except OSError as error:
-            raise SlotImageError(f"qemu-img exited 0, but the export can't be read: {error}") from error
-        if size == 0:
-            raise SlotImageError(f"qemu-img exited 0 and left an empty file for {disk}")
+            raise SlotImageError(f"could not read the size of {disk}: {error}") from error
         LOG.info(
             "[%s] exported in %d s: a disk of %d bytes to a file of %d bytes",
             self.name,
@@ -3353,31 +3608,17 @@ class SlotImage:
             used,
             size,
         )
+        return size
 
     @staticmethod
     def _lines(said: str) -> List[str]:
         """
+        What a program said, for an error to quote. Not for telling whether a script ran to its end: LastLine does.
+
         :param said: what a program printed.
         :return: its lines that hold anything, stripped, and cut to SLOT_IMAGE_SAID_CHARACTERS.
         """
         return [line.strip()[:SLOT_IMAGE_SAID_CHARACTERS] for line in said.splitlines() if line.strip()]
-
-    @staticmethod
-    def _name(partial: str, output: str) -> int:
-        """
-        Gives the exported file the output's name, in one step: the name never holds part of an image.
-
-        :param partial: the exported file, whole.
-        :param output: the image's file, by its full path, in the same directory.
-        :return: the image's size, in bytes.
-        :raises SlotImageError: when the file can't be renamed.
-        """
-        try:
-            size = os.path.getsize(partial)
-            os.replace(partial, output)
-        except OSError as error:
-            raise SlotImageError(f"the image couldn't be given its name: {error}") from error
-        return size
 
     @staticmethod
     def _since(started: float) -> int:
@@ -3726,8 +3967,19 @@ def main() -> int:
     parser.add_argument("--debug", action="store_true", help="log every multipass command")
     parser.add_argument("--log", help="append the log to this file instead of standard output")
     args = parser.parse_args()
-    if args.command == "slot-image" and not args.output:
-        parser.error("slot-image needs --output: the file the image is written to")
+    if args.command != "slot-image" and args.output is not None:
+        parser.error(f"{args.command} takes no --output: only slot-image writes an image")
+    if args.command == "slot-image":
+        if not args.output:
+            parser.error("slot-image needs --output: the file the image is written to")
+        # Before any file is opened, the log's too: elsewhere than on Linux as root nothing is written, and the image
+        # is never a name of the log, or of the config. So what is refused here is said on standard error.
+        try:
+            SlotImage.check_host()
+            SlotImage.check_apart(args.output, "--log", args.log)
+            SlotImage.check_apart(args.output, "--config", args.config)
+        except SlotImageError as error:
+            parser.exit(1, f"runnerd: no slot image: {error}\n")
 
     if args.log:
         handler: logging.Handler = logging.FileHandler(args.log, encoding="utf-8")

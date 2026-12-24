@@ -19,7 +19,7 @@ import pytest
 from test_slot_contents import CONTENTS, RELEASE
 
 import runnerd
-from runnerd import SLOT_CONTENTS_SCRIPT
+from runnerd import CONTENTS_INSTALLED, SLOT_CONTENTS_SCRIPT, LastLine
 
 pytestmark = pytest.mark.skipif(sys.platform == "win32", reason="runs the slot's script with bash stand-ins")
 
@@ -230,6 +230,19 @@ def test_a_key_whose_fingerprint_matches_is_trusted_for_its_source_alone(slot: S
     ]
     assert slot.programs() == ["curl", "gpg", "gpg", "gpg", "apt-get", "apt-cache", "apt-get", "docker", "docker"]
     assert "infrahouse-release" in result.stdout
+
+
+def test_the_last_line_says_that_the_contents_are_in(slot: Slot) -> None:
+    """
+    Once everything is installed, the script prints CONTENTS_INSTALLED, last and whole: what the slot image waits for
+    before it takes the contents for installed. A script that fails doesn't print it.
+    """
+    result = slot.run(CONTENTS)
+    assert result.returncode == 0, result.stderr
+    assert LastLine.printed(result.stdout) == CONTENTS_INSTALLED
+    failed = slot.run(CONTENTS, DOCKER_FAILS="postgres:18")
+    assert failed.returncode == 1
+    assert CONTENTS_INSTALLED not in failed.stdout
 
 
 @pytest.mark.parametrize(

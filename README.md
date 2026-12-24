@@ -767,7 +767,7 @@ runnerd makes the image, names it, and makes slots from it. It doesn't share the
 it, and which of them makes it, is up to what sets the hosts up.
 
 - `runnerd.py slot-image --config <file> --output <file>` makes the image: it builds one slot, cleans it, and exports
-  its disk to the output. On Linux only, as root.
+  its disk to the output. On Linux only, as root, one run at a time on a host. No other command takes `--output`.
 - `runnerd.py slot-image-id --config <file>` prints the ID of the image that config asks for: a SHA-256 of what goes
   into the image. Hosts that share an image name it by this ID.
 
@@ -805,28 +805,53 @@ EC2 the recipe took about 4 minutes.
 3. It boots the slot once more, which also shows that the slot boots, and cleans it (below): 630 s at most.
 4. It stops the slot. If the slot doesn't stop in 120 s, it is forced off, which is safe after the clean-up's sync,
    and the log says so. Nothing boots it again. 240 s at most; 17 s on EC2, with the boot and the clean-up.
-5. It exports the slot's disk with `/usr/bin/qemu-img`, as a zstd-compressed qcow2, to `<output>.partial`: 600 s at
-   most. On EC2 a disk that used 4.3 GB made a file of 1.68 GB in 29 s.
+5. It exports the slot's disk with `/usr/bin/qemu-img`, as a zstd-compressed qcow2, to a new file of its own,
+   `<output>.<8 hex digits>.partial`, beside the output: 600 s at most. On EC2 a disk that used 4.3 GB made a file of
+   1.68 GB in 29 s.
 6. It deletes the slot, 120 s at most, and then renames the file to the output.
+
+One `slot-image` runs at a time on a host, whatever the outputs: every run builds the same instance, and two at once
+would delete each other's slot, or export it uncleaned. A run holds a lock from before step 1 until its image has its
+name (flock on `/run/runnerd-slot-image.lock`). A second run doesn't wait: it exits 1 at once, and has touched nothing.
+The lock goes with the process that holds it, however that ends, so there is never one to clear.
 
 The exit code is 0 only when the image is there. A step that fails ends the run with exit code 1:
 
 - No file has the output's name, unless an earlier run left one, which is untouched: the output gets its name only
-  once the image is whole and the slot is deleted. `<output>.partial` is removed.
+  once the image is whole, its bytes are on the disk, and the slot is deleted.
+- The run's own file beside the output is removed. A run never writes to, publishes or removes a file that it didn't
+  create: not one an earlier run left, and not a link. A run that is killed leaves its `.partial` file, which nothing
+  reads: remove it.
 - The slot is left as it is, to be looked into, as `build` leaves one: `multipass list` says whether it is there,
   and `multipass exec runnerd-slot-image -- <command>` boots it and runs a command in it. The next `slot-image` deletes
-  it first. A slot whose launch hung twice is the exception: `build`'s way is to look into it, log what it found, and
-  delete it.
+  it first.
+- Two failures leave no slot. A launch that hung twice: `build`'s way is to look into the slot, log what it found,
+  and delete it. And the rename of step 6, on a full disk, say: the slot is deleted by then, and the log says so.
 - The log says which step failed and why, and for a run that succeeds, how long each step took and the image's size.
 
-Before it builds anything, `slot-image` refuses a host that isn't Linux or a user that isn't root, a host without
-`/usr/bin/qemu-img` (it names the package), an output whose directory isn't there, and a cloud-init file it can't read.
+Before it builds anything, `slot-image` refuses:
 
-The clean-up is a script that runs in the slot, as root (`SLOT_CLEAN_SCRIPT` in `runnerd.py`). It waits for the boot's
-own cloud-init, then removes what must differ between slots or must not be shared, syncs the disk and trims it. It
-reaches the slot on `multipass transfer`'s standard input, as runnerd's other scripts do. runnerd takes the slot for
-cleaned only if the script exited 0 and the last line it printed is `runnerd-slot-clean: cleaned`: a script that never
-ran exits 0 too, and an uncleaned image is never exported.
+- a host that isn't Linux, or a user that isn't root. It says so on standard error before it reads the config or
+  opens its log, so that nothing is written elsewhere;
+- a `--log` that names the image's file, as the same path, as another spelling of it, or as a link to it: the log
+  would be written into the image. Said on standard error too, before the log is opened. The config and its
+  cloud-init file are held apart from the output the same way: the image would replace them;
+- an output that names no file (it ends in a slash, or in `.` or `..`), or whose directory isn't there. The directory
+  is the one the file system finds, links followed as they come: where `d/link` is a link, `d/link/../out` is not
+  `d/out`;
+- a host without `/usr/bin/qemu-img` (it names the package), and a cloud-init file it can't read;
+- a host where another `slot-image` holds the lock.
+
+Two scripts run in the slot, and each can reach it empty or cut short and still exit 0: an empty file runs without
+an error. So for the image, each must also say that it ran to its end, as the last line it printed, whole. A line
+ends at a line feed, and nothing else: a line that only ends like the one expected doesn't count.
+
+- The script that installs the contents: `runnerd-slot-contents: the pool's contents are in`. `build` and `run` go by
+  its exit code, as before: only the image, which other hosts take for one that has the contents, asks for the line.
+- The clean-up (`SLOT_CLEAN_SCRIPT` in `runnerd.py`), which runs as root. It waits for the boot's own cloud-init, then
+  removes what must differ between slots or must not be shared, syncs the disk and trims it. It reaches the slot on
+  `multipass transfer`'s standard input, as runnerd's other scripts do. runnerd takes the slot for cleaned only if the
+  script exited 0 and the last line it printed is `runnerd-slot-clean: cleaned`: an uncleaned image is never exported.
 
 ### What the image holds
 
